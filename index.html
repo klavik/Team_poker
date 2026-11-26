@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>Team_poker v1.3.16</title>
+  <title>Team_poker v1.3.17</title>
   <link rel="icon" type="image/svg+xml" href="./favicon-spade.svg">
-  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./styles.css?v=1.3.17">
   <script src="./firebase-config.js"></script>
   <script src="./gitlab-integration-config.js"></script>
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="./app.js?v=1.3.17"></script>
 </head>
 <body>
 <header class="app-header">
@@ -23,7 +23,7 @@
         height="44"
       >
       <div class="brand-copy">
-        <h1>Team_poker <span class="app-version">v1.3.16</span></h1>
+        <h1>Team_poker <span class="app-version">v1.3.17</span></h1>
         <p>Оценка backend- и frontend-задач в человеко-днях</p>
       </div>
     </div>
@@ -232,7 +232,7 @@
         </section>
         <div class="content-grid">
           <div>
-            <section class="panel">
+            <section id="votingCard" class="panel">
               <h2>Голосование</h2>
 
               <div class="metrics">
@@ -276,9 +276,9 @@
             </section>
 
             <section id="historyCard" class="panel hidden">
-              <h2>История раундов</h2>
+              <h2>История оценок и раундов</h2>
               <p class="muted small">
-                Голоса, статистика и зафиксированная оценка каждого завершённого раунда.
+                Итоговые оценки, голосования и ручные оценки без голосования.
               </p>
               <div id="roundHistoryList" class="round-history-list"></div>
             </section>
@@ -306,6 +306,21 @@
     </section>
   </section>
 </main>
+
+<dialog id="manualEstimateDialog">
+  <form method="dialog" class="dialog-card" onsubmit="return false">
+    <div class="dialog-title-row"><h2>Оценить без голосования</h2></div>
+    <p id="manualEstimateIssueTitle" class="muted"></p>
+    <label for="manualEstimateValue">Трудозатраты (ч.д.)</label>
+    <input id="manualEstimateValue" type="text" inputmode="decimal" autocomplete="off" placeholder="Например, 0,25">
+    <p class="muted small">Минимум 0,1 ч.д. Точка или запятая. Голосование не запускается.</p>
+    <div id="manualEstimateMessage" class="form-message" aria-live="polite"></div>
+    <div class="actions">
+      <button id="saveManualEstimateBtn" class="button primary" type="button">Зафиксировать оценку</button>
+      <button id="manualEstimateCancelBtn" class="button secondary" type="button" data-close-dialog="manualEstimateDialog">Отмена</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="passwordDialog">
   <form method="dialog" class="dialog-card" onsubmit="return false">

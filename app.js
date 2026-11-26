@@ -31,6 +31,7 @@ import {
   where,
   onSnapshot,
   writeBatch,
+  runTransaction,
   serverTimestamp,
   arrayUnion,
   arrayRemove,
@@ -78,7 +79,11 @@ let unsubscribeRounds = null;
 let unsubscribeUsers = null;
 let activeVoteSubscriptionKey = null;
 let editingMemberEmail = null;
-let pendingTaskLink = readTaskLinkFromHash();
+// A refresh opens the latest session; a fresh explicit deep link is respected.
+let pendingTaskLink = initialTaskLink();
+let sessionSelectionLocked = false;
+let manualEstimateContext = null;
+let manualEstimateInProgress = false;
 let taskLinkErrorShown = false;
 let resolvingMovedLink = false;
 let pendingCreatedIssueId = null;
@@ -1293,7 +1298,21 @@ function bindEvents() {
   $("copyIssueLinkBtn").addEventListener("click", copyIssueLink);
 
   $("teamSelect").addEventListener("change", event => selectTeam(event.target.value));
-  $("sessionSelect").addEventListener("change", event => selectSession(event.target.value));
+  $("sessionSelect").addEventListener("change", event => {
+    sessionSelectionLocked = true;
+    pendingTaskLink = null;
+    selectSession(event.target.value);
+  });
+  $("saveManualEstimateBtn").addEventListener("click", finalizeManualEstimate);
+  $("manualEstimateValue").addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      finalizeManualEstimate();
+    }
+  });
+  $("manualEstimateDialog").addEventListener("cancel", event => {
+    if (manualEstimateInProgress) event.preventDefault();
+  });
 
   document.querySelectorAll("[data-close-dialog]").forEach(button => {
     button.addEventListener("click", () => closeDialog(button.dataset.closeDialog));
@@ -1330,6 +1349,7 @@ function bindEvents() {
 
   window.addEventListener("hashchange", () => {
     pendingTaskLink = readTaskLinkFromHash();
+    if (pendingTaskLink) sessionSelectionLocked = true;
     taskLinkErrorShown = false;
     applyPendingTaskLink();
   });
@@ -1482,6 +1502,20 @@ function fillSelectedMemberName() {
   }
 }
 
+function initialTaskLink() {
+  const navigation = window.performance?.getEntriesByType?.("navigation")?.[0];
+  // Old versions automatically wrote a task hash. Do not restore it on reload.
+  if (navigation?.type === "reload" || window.history.state?.teamPokerAutoTaskHash === true) {
+    if (window.location.hash) {
+      const url = new URL(window.location.href);
+      url.hash = "";
+      window.history.replaceState(null, "", url.toString());
+    }
+    return null;
+  }
+  return readTaskLinkFromHash();
+}
+
 function readTaskLinkFromHash() {
   const rawHash = window.location.hash.replace(/^#/, "");
   if (!rawHash) return null;
@@ -1524,7 +1558,7 @@ function syncCurrentTaskLink() {
       Поэтому интеграция Team_calculator должна получить
       отдельное уведомление о смене открытой задачи.
     */
-    window.history.replaceState(null, "", nextUrl.hash);
+    window.history.replaceState({ teamPokerAutoTaskHash: true }, "", nextUrl.hash);
   }
 
   window.dispatchEvent(
@@ -1636,6 +1670,7 @@ function applyPendingTaskLink() {
 
   if (state.sessionId !== sessionId) {
     if (state.sessions.some(session => session.id === sessionId)) {
+      sessionSelectionLocked = true;
       selectSession(sessionId);
     }
     return;
@@ -1839,6 +1874,7 @@ function selectTeam(teamId) {
   resetIssueGitLabStatusFilters();
   clearCalculatorDeliveryStatuses();
 
+  sessionSelectionLocked = false;
   state.teamId = teamId || null;
   state.members = [];
   state.sessions = [];
@@ -2520,6 +2556,17 @@ async function removeMember(email) {
   }
 }
 
+function compareSessionsNewestFirst(a, b) {
+  return timestampValue(b.createdAt) - timestampValue(a.createdAt)
+    || String(b.id).localeCompare(String(a.id));
+}
+
+function chooseSessionId(sessions, currentId, linkedId, locked) {
+  if (linkedId && sessions.some(session => session.id === linkedId)) return linkedId;
+  if (locked && sessions.some(session => session.id === currentId)) return currentId;
+  return sessions[0]?.id || null;
+}
+
 function startSessionsListener() {
   const sessionsRef = collection(db, "teams", state.teamId, "sessions");
 
@@ -2528,32 +2575,20 @@ function startSessionsListener() {
     { includeMetadataChanges: true },
     snapshot => {
       state.sessions = snapshot.docs
-        .map(sessionDoc => ({ id: sessionDoc.id, ...sessionDoc.data() }))
-        .sort((a, b) => timestampValue(b.createdAt) - timestampValue(a.createdAt));
+        .map(sessionDoc => ({ id: sessionDoc.id, ...sessionDoc.data({ serverTimestamps: "estimate" }) }))
+        .sort(compareSessionsNewestFirst);
 
       const linkedSessionId = pendingTaskLink?.teamId === state.teamId
         ? pendingTaskLink.sessionId
         : null;
-
-      const newestUnfinishedSession =
-        state.sessions.find(
-          session => session.status !== "finished"
-        )
-        || null;
-
-      const newestFinishedSession =
-        state.sessions.find(
-          session => session.status === "finished"
-        )
-        || null;
-
-      const nextSessionId = linkedSessionId && state.sessions.some(session => session.id === linkedSessionId)
-        ? linkedSessionId
-        : state.sessions.some(session => session.id === state.sessionId)
-          ? state.sessionId
-          : newestUnfinishedSession?.id
-            || newestFinishedSession?.id
-            || null;
+      const linkedExists = state.sessions.some(session => session.id === linkedSessionId);
+      const nextSessionId = chooseSessionId(state.sessions, state.sessionId,
+        linkedSessionId, sessionSelectionLocked);
+      // A cached snapshot may be incomplete. Re-evaluate on the first server
+      // snapshot unless the user deliberately chose a session or followed a link.
+      if (linkedExists || (!snapshot.metadata.fromCache && state.sessions.length)) {
+        sessionSelectionLocked = true;
+      }
 
       renderSessions();
 
@@ -2690,7 +2725,9 @@ async function createSession() {
       $("sessionName").value = "";
       $("sessionIteration").value = "";
       closeDialog("sessionDialog");
-      localStorage.setItem(`planningPoker.firebase.sessionId.${state.teamId}`, sessionRef.id);
+      sessionSelectionLocked = true;
+      pendingTaskLink = null;
+      selectSession(sessionRef.id);
       toast("Сессия создана.", "success");
     } catch (error) {
       handleError(error, target);
@@ -4182,7 +4219,9 @@ function issueDisplayStatusText(issue) {
     return "На переоценку";
   }
 
-  return issueStatusText(issue?.status);
+  return issue?.status === "estimated" && issue.estimateMethod === "manual"
+    ? "Оценена · Без голосования"
+    : issueStatusText(issue?.status);
 }
 
 function issueGitLabWorkflowStatus(issue) {
@@ -4546,7 +4585,7 @@ function issueListItemHtml(issue) {
       ? `
           <span
             class="reestimate-issue-badge"
-            title="После переноса требуется повторное голосование и новая итоговая оценка."
+            title="После переноса требуется новая итоговая оценка."
           >
             <span aria-hidden="true">↻</span>
             На переоценку
@@ -6226,13 +6265,14 @@ async function buildRoundSnapshot(
   };
 
   if (status === "finalized") {
-    payload.finalizedAt = serverTimestamp();
+    payload.estimateMethod = finalization.estimateMethod ?? existing.estimateMethod ?? state.issue?.estimateMethod ?? null;
+    payload.finalizedAt = finalization.finalizedByUid ? serverTimestamp() : existing.finalizedAt ?? state.issue?.finalizedAt ?? null;
     payload.finalizedByUid =
-      finalization.finalizedByUid ?? null;
+      finalization.finalizedByUid ?? existing.finalizedByUid ?? state.issue?.finalizedByUid ?? null;
     payload.finalizedByEmail =
-      finalization.finalizedByEmail ?? null;
+      finalization.finalizedByEmail ?? existing.finalizedByEmail ?? state.issue?.finalizedByEmail ?? null;
     payload.finalizedByDisplayName =
-      finalization.finalizedByDisplayName ?? null;
+      finalization.finalizedByDisplayName ?? existing.finalizedByDisplayName ?? state.issue?.finalizedByDisplayName ?? null;
   }
 
   return payload;
@@ -6292,7 +6332,13 @@ function renderRoundHistory() {
       votes: []
     };
 
-    if (!existing.votes.length && state.votes.length) {
+    if (state.issue.estimateMethod === "manual") {
+      existing.estimateMethod = "manual";
+      existing.votes = [];
+      existing.finalizedAt = state.issue.finalizedAt;
+      existing.finalizedByDisplayName = state.issue.finalizedByDisplayName;
+      existing.finalizedByEmail = state.issue.finalizedByEmail;
+    } else if (!existing.votes.length && state.votes.length) {
       existing.votes = state.votes;
     }
 
@@ -6337,6 +6383,7 @@ function renderRoundHistory() {
     const estimateVersion = Number(item.estimateVersion || 0) || null;
 
     const date = formatHistoryDate(item.finalizedAt || item.revealedAt);
+    const isManual = item.estimateMethod === "manual";
     const votesHtml = item.votes.length
       ? item.votes
           .slice()
@@ -6356,9 +6403,9 @@ function renderRoundHistory() {
       <details class="round-history-item" ${index === 0 ? "open" : ""}>
         <summary>
           <span>
-            <strong>Раунд ${item.round}</strong>
+            <strong>${isManual ? "Оценка без голосования" : `Раунд ${item.round}`}</strong>
             <span class="history-summary">
-              ${item.votes.length} голосов
+              ${isManual ? escapeHtml(item.finalizedByDisplayName || item.finalizedByEmail || "") : `${item.votes.length} голосов`}
               ${date ? ` · ${escapeHtml(date)}` : ""}
             </span>
           </span>
@@ -6372,7 +6419,7 @@ function renderRoundHistory() {
         </summary>
 
         <div class="round-history-body">
-          <div class="history-metrics">
+          ${isManual ? "" : `<div class="history-metrics">
             <div><span>Минимум</span><strong>${stats?.min ?? "—"}</strong></div>
             <div><span>Медиана</span><strong>${stats?.median ?? "—"}</strong></div>
             <div><span>Максимум</span><strong>${stats?.max ?? "—"}</strong></div>
@@ -6380,7 +6427,7 @@ function renderRoundHistory() {
 
           <div class="history-votes">
             ${votesHtml}
-          </div>
+          </div>`}
 
           ${
             item.status === "legacy"
@@ -6533,7 +6580,7 @@ function renderIssue() {
       ? "Выберите оценку. До раскрытия другие участники увидят только факт голосования."
       : nonVotingNotice,
     revealed: "Оценки раскрыты. Можно просмотреть результаты.",
-    estimated: `Итоговая оценка: ${issue.finalEstimate} человеко-дней.`
+    estimated: `Итоговая оценка: ${issue.finalEstimate} человеко-дней.${issue.estimateMethod === "manual" ? " Без голосования." : ""}`
   })[issue.status];
 
   $("pokerCards").querySelectorAll("[data-vote-value]").forEach(button => {
@@ -6553,18 +6600,19 @@ function renderIssue() {
         ? "Ваша роль не учитывается среди голосующих."
         : "";
 
+  show($("votingCard"), issue.estimateMethod !== "manual");
   renderLeadIssueActions();
   renderResults();
   renderRoundHistory();
   syncCurrentTaskLink();
 
   const estimatedRole = finalizationEstimatedRole(issue);
-  const canFinalizeStatus = ["revealed", "estimated"].includes(issue.status);
+  const canFinalizeStatus = ["revealed", "estimated"].includes(issue.status) && issue.estimateMethod !== "manual";
 
   $("finalEstimate").value =
     issue.finalEstimate || suggestedEstimate() || "";
 
-  $("finalEstimate").disabled = !canManageEstimation();
+  $("finalEstimate").disabled = !canManageEstimation() || issue.estimateMethod === "manual";
 
   $("finalizeBtn").disabled =
     !canManageEstimation() ||
@@ -6589,7 +6637,7 @@ function renderIssue() {
   } else if (issue.finalEstimate != null) {
     setFormMessage(
       $("finalMessage"),
-      `Зафиксировано: ${developmentAreaLabel(issue.estimatedRole)} · ${issue.finalEstimate} ч.д. · версия ${issue.estimateVersion || 1}`,
+      `Зафиксировано: ${developmentAreaLabel(issue.estimatedRole)} · ${issue.finalEstimate} ч.д. · версия ${issue.estimateVersion || 1}${issue.estimateMethod === "manual" ? " · Без голосования" : ""}`,
       "success"
     );
   } else {
@@ -6637,6 +6685,9 @@ function renderLeadIssueActions() {
     if (issue.status === "pending") {
       buttons.push(
         '<button class="button primary" type="button" data-issue-action="start">Начать голосование</button>'
+      );
+      if (canSetManualEstimate(issue)) buttons.push(
+        '<button class="button secondary manual-estimate-button" type="button" data-issue-action="manual-estimate">Оценить без голосования</button>'
       );
     }
 
@@ -6924,6 +6975,11 @@ function currentIssueRef() {
 async function issueAction(action) {
   if (!state.issue) return;
 
+  if (action === "manual-estimate") {
+    openManualEstimateDialog();
+    return;
+  }
+
   if (action === "edit") {
     if (!canEditIssue()) return;
     openEditIssueDialog();
@@ -7004,11 +7060,9 @@ async function issueAction(action) {
         ? "finalized"
         : "revealed";
 
-      const snapshot = await buildRoundSnapshot(
-        round,
-        archiveStatus,
-        state.issue.finalEstimate ?? null
-      );
+      const snapshot = state.issue.estimateMethod === "manual"
+        ? manualRoundPayload(state.issue, round)
+        : await buildRoundSnapshot(round, archiveStatus, state.issue.finalEstimate ?? null);
 
       const batch = writeBatch(db);
       batch.set(roundDocumentRef(round), snapshot, { merge: true });
@@ -7016,6 +7070,7 @@ async function issueAction(action) {
         status: "voting",
         currentRound: round + 1,
         finalEstimate: null,
+        estimateMethod: null,
         finalizedAt: null,
         finalizedByUid: null,
         finalizedByEmail: null,
@@ -7046,6 +7101,7 @@ function latestIssueEstimateInfo(
   ) {
     return {
       finalEstimate: currentEstimate,
+      estimateMethod: issue.estimateMethod || null,
       estimatedRole: issue.estimatedRole,
       estimateVersion: Math.max(
         1,
@@ -7081,6 +7137,7 @@ function latestIssueEstimateInfo(
   ) {
     return {
       finalEstimate: previousValue,
+      estimateMethod: previous.estimateMethod || null,
       estimatedRole:
         previous.estimatedRole || issue.estimatedRole,
       estimateVersion: Math.max(
@@ -7540,6 +7597,7 @@ async function moveIssueRecordToSession({
             status: "pending",
             currentRound: reestimateRound,
             finalEstimate: null,
+            estimateMethod: null,
             finalizedAt: null,
             finalizedByUid: null,
             finalizedByEmail: null,
@@ -7566,6 +7624,7 @@ async function moveIssueRecordToSession({
             ),
             finalEstimate:
               previousEstimate.finalEstimate,
+            estimateMethod: previousEstimate.estimateMethod || null,
             estimatedRole:
               previousEstimate.estimatedRole,
             estimateVersion:
@@ -8004,6 +8063,7 @@ async function moveIssueToSession() {
           newUrl.hash
         );
 
+        sessionSelectionLocked = true;
         selectSession(targetSessionId);
 
         toast(
@@ -8136,6 +8196,7 @@ function suggestedEstimate() {
 
 function renderResults() {
   const visible = state.issue &&
+    state.issue.estimateMethod !== "manual" &&
     ["revealed", "estimated"].includes(state.issue.status);
 
   show($("resultsCard"), visible);
@@ -8160,8 +8221,129 @@ function renderResults() {
   $("maxVote").textContent = stats?.max ?? "—";
 }
 
+function parseManualEstimate(raw) {
+  const text = String(raw ?? "").trim();
+  if (!/^\d+(?:[.,]\d+)?$/.test(text)) return null;
+  const value = Number(text.replace(",", "."));
+  return Number.isFinite(value) && value >= 0.1 ? value : null;
+}
+
+function canSetManualEstimate(issue = state.issue) {
+  return Boolean(canManageEstimation() && issue?.status === "pending"
+    && issue.moveState !== "copying" && !issue._hasPendingWrites
+    && isValidDevelopmentArea(issue.estimatedRole));
+}
+
+function openManualEstimateDialog() {
+  if (!canSetManualEstimate()) return;
+  manualEstimateContext = {
+    teamId: state.teamId, sessionId: state.sessionId, issueId: state.issue.id,
+    round: Number(state.issue.currentRound || 1),
+    version: Number(state.issue.estimateVersion || 0),
+    sessionName: currentSession()?.name || "", team: currentTeamSnapshot()
+  };
+  $("manualEstimateIssueTitle").textContent = state.issue.title || "";
+  $("manualEstimateValue").value = "";
+  setFormMessage($("manualEstimateMessage"));
+  openDialog("manualEstimateDialog");
+  $("manualEstimateValue").focus();
+}
+
+function manualRoundPayload(issue, round) {
+  return {
+    round, status: "finalized", estimateMethod: "manual", votes: [], voteCount: 0,
+    min: null, median: null, max: null, revealedAt: null,
+    finalEstimate: issue.finalEstimate, estimatedRole: issue.estimatedRole,
+    estimatedTeamId: issue.estimatedTeamId ?? null, estimatedTeamName: issue.estimatedTeamName ?? null,
+    estimateVersion: issue.estimateVersion,
+    finalizedAt: issue.finalizedAt ?? null, finalizedByUid: issue.finalizedByUid ?? null,
+    finalizedByEmail: issue.finalizedByEmail ?? null,
+    finalizedByDisplayName: issue.finalizedByDisplayName ?? null, updatedAt: serverTimestamp()
+  };
+}
+
+async function finalizeManualEstimate() {
+  if (manualEstimateInProgress || !manualEstimateContext) return;
+  const context = manualEstimateContext;
+  const target = $("manualEstimateMessage");
+  const value = parseManualEstimate($("manualEstimateValue").value);
+  if (value === null) return setFormMessage(target, "Введите число не меньше 0,1 ч.д.");
+  if (!canSetManualEstimate() || state.teamId !== context.teamId
+    || state.sessionId !== context.sessionId || state.issue?.id !== context.issueId) {
+    return setFormMessage(target, "Задача изменилась. Закройте окно и откройте её заново.");
+  }
+  const actor = currentActorSnapshot();
+  const issueRef = doc(db, "teams", context.teamId, "sessions", context.sessionId, "issues", context.issueId);
+  const sessionRef = doc(db, "teams", context.teamId, "sessions", context.sessionId);
+  const roundRef = doc(db, "teams", context.teamId, "sessions", context.sessionId, "issues", context.issueId, "rounds", String(context.round));
+  manualEstimateInProgress = true;
+  $("manualEstimateCancelBtn").disabled = true;
+  try {
+    await withButton($("saveManualEstimateBtn"), "Сохранение...", async () => {
+      const outcome = await runTransaction(db, async transaction => {
+        const issueSnapshot = await transaction.get(issueRef);
+        const sessionSnapshot = await transaction.get(sessionRef);
+        const roundSnapshot = await transaction.get(roundRef);
+        if (!issueSnapshot.exists() || !sessionSnapshot.exists()) throw new Error("Задача или сессия удалена.");
+        const stored = issueSnapshot.data();
+        if (stored.status !== "pending" || stored.moveState === "copying"
+          || Number(stored.currentRound || 1) !== context.round
+          || Number(stored.estimateVersion || 0) !== context.version || roundSnapshot.exists()
+          || !isValidDevelopmentArea(stored.estimatedRole)) {
+          throw new Error("Задача уже изменилась или голосование началось. Обновите карточку.");
+        }
+        const version = context.version + 1;
+        const timestamp = serverTimestamp();
+        const fields = {
+          finalEstimate: value, estimateMethod: "manual", estimateVersion: version,
+          finalizedAt: timestamp, finalizedByUid: actor.uid, finalizedByEmail: actor.email,
+          finalizedByDisplayName: actor.displayName, status: "estimated", reestimateRequired: false,
+          reestimatedAt: stored.reestimateRequired === true ? timestamp : stored.reestimatedAt || null,
+          reestimatedByUid: stored.reestimateRequired === true ? actor.uid : stored.reestimatedByUid || null,
+          reestimatedByEmail: stored.reestimateRequired === true ? actor.email : stored.reestimatedByEmail || null,
+          reestimatedByDisplayName: stored.reestimateRequired === true ? actor.displayName : stored.reestimatedByDisplayName || null,
+          updatedAt: timestamp
+        };
+        transaction.update(issueRef, fields);
+        transaction.set(roundRef, manualRoundPayload({ ...stored, ...fields }, context.round));
+        const gitlabJob = buildGitLabEstimateJob({ issue: { id: context.issueId, ...stored },
+          finalEstimate: value, estimatedRole: stored.estimatedRole, estimateVersion: version,
+          finalizedBy: actor, context });
+        if (gitlabJob) transaction.set(doc(db, "teams", context.teamId, gitlabJob.collectionName, gitlabJob.id), gitlabJob.data);
+        if (!isValidDevelopmentArea(sessionSnapshot.data().developmentArea)) {
+          transaction.update(sessionRef, { developmentArea: stored.estimatedRole,
+            estimatedTeamId: context.team.id, estimatedTeamName: context.team.name,
+            developmentAreaCapturedAt: timestamp, updatedAt: timestamp });
+        }
+        return { version, gitlabJob };
+      });
+      closeDialog("manualEstimateDialog");
+      manualEstimateContext = null;
+      try {
+        const committed = await getDoc(issueRef);
+        if (committed.exists() && Number(committed.data().estimateVersion) === outcome.version) {
+          const payload = buildTeamCalendarEstimatePayload({ id: committed.id, ...committed.data() }, context);
+          if (payload && typeof window.TeamCalculatorIntegration?.syncPayload === "function") {
+            const result = await window.TeamCalculatorIntegration.syncPayload(payload);
+            if (result?.ok === false) throw new Error(result.error || "Не удалось передать оценку.");
+          }
+        }
+      } catch (error) {
+        console.error("Ошибка передачи ручной оценки в Team_calculator", error);
+        toast("Оценка сохранена. Не удалось передать в Team_calculator; доступна повторная отправка.");
+      }
+      toast(`Оценка без голосования сохранена: ${value} ч.д. · версия ${outcome.version}${outcome.gitlabJob ? " · в очереди GitLab" : ""}.`, "success", 5000);
+    });
+  } catch (error) {
+    handleError(error, target);
+  } finally {
+    manualEstimateInProgress = false;
+    $("manualEstimateCancelBtn").disabled = false;
+  }
+}
+
 async function finalizeEstimate() {
-  if (!canManageEstimation() || !state.issue) return;
+  if (!canManageEstimation() || !state.issue || !["revealed", "estimated"].includes(state.issue.status) || state.issue.estimateMethod === "manual") return;
 
   const value = Number($("finalEstimate").value);
   const target = $("finalMessage");
@@ -8199,6 +8381,7 @@ async function finalizeEstimate() {
       estimatedTeamName:
         state.issue.estimatedTeamName || teamSnapshot.name,
       estimateVersion: nextVersion,
+      estimateMethod: "voting",
       finalizedByUid: actor.uid,
       finalizedByEmail: actor.email,
       finalizedByDisplayName: actor.displayName
@@ -8221,6 +8404,7 @@ async function finalizeEstimate() {
 
     batch.update(currentIssueRef(), {
       finalEstimate: value,
+      estimateMethod: "voting",
       estimatedRole,
       estimatedTeamId: finalization.estimatedTeamId,
       estimatedTeamName: finalization.estimatedTeamName,
@@ -8498,7 +8682,8 @@ function buildGitLabEstimateJob({
   finalEstimate,
   estimatedRole,
   estimateVersion,
-  finalizedBy
+  finalizedBy,
+  context = null
 }) {
   const config = configuredGitLabIntegration();
   const externalTaskUrl = String(
@@ -8510,7 +8695,7 @@ function buildGitLabEstimateJob({
   }
 
   const jobId = gitLabEstimateJobId({
-    sessionId: state.sessionId,
+    sessionId: context?.sessionId || state.sessionId,
     issueId: issue.id,
     estimatedRole,
     estimateVersion
@@ -8525,8 +8710,8 @@ function buildGitLabEstimateJob({
       status: "pending",
       idempotencyKey: jobId,
 
-      teamId: state.teamId,
-      sessionId: state.sessionId,
+      teamId: context?.teamId || state.teamId,
+      sessionId: context?.sessionId || state.sessionId,
       issueId: issue.id,
       issueTitle: issue.title || "",
       externalTaskUrl,
@@ -8685,8 +8870,8 @@ function buildTeamCalendarEstimatePayload(
         },
 
     team: {
-      id: issue.estimatedTeamId || state.teamId,
-      name: issue.estimatedTeamName || currentTeam()?.name || ""
+      id: issue.estimatedTeamId || context?.teamId || state.teamId,
+      name: issue.estimatedTeamName || context?.team?.name || currentTeam()?.name || ""
     },
     session: {
       id:
