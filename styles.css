@@ -2094,3 +2094,8 @@ dialog::backdrop { background: rgba(15, 23, 42, .48); }
 /* v1.3.17: standalone manual estimation action */
 .button.manual-estimate-button { border-color: #d97706; color: #92400e; background: #fffbeb; }
 .button.manual-estimate-button:hover { background: #fef3c7; }
+
+/* v1.3.18 — точечный поиск GitLab */
+.gitlab-url-row { display:flex; gap:8px; align-items:center; margin:6px 0; }
+.gitlab-url-row input { flex:1; min-width:0; }
+.gitlab-discovery-description { white-space:pre-wrap; overflow-wrap:anywhere; max-height:180px; overflow:auto; margin:8px 0 0; }

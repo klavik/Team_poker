@@ -26,6 +26,7 @@ import {
   updateDoc,
   deleteDoc,
   getDocs,
+  getDocsFromServer,
   getDoc,
   query,
   where,
@@ -164,6 +165,11 @@ let gitlabDiscoveryCandidates = [];
 let gitlabDiscoveryExisting = [];
 let gitlabDiscoveryConflicts = [];
 let gitlabDiscoveryInProgress = false;
+let gitlabDiscoveryMode = "bulk";
+let gitlabDiscoveryGeneration = 0;
+let gitlabDiscoveryWaitTimer = null;
+let gitlabDiscoveryResultContext = null;
+let gitlabDiscoveryImporting = false;
 
 const $ = id => document.getElementById(id);
 
@@ -1224,9 +1230,32 @@ function bindEvents() {
     "click",
     openGitLabDiscoveryDialog
   );
+  $("openGitLabIssueUrlBtn").addEventListener("click", () => openGitLabDiscoveryDialog("url"));
+  $("lookupGitLabIssueBtn").addEventListener("click", () => requestGitLabDiscovery());
+  $("gitlabIssueUrl").addEventListener("keydown", event => {
+    if (event.key === "Enter") { event.preventDefault(); requestGitLabDiscovery(); }
+  });
+  $("gitlabIssueUrl").addEventListener("input", () => {
+    if (gitlabDiscoveryMode !== "url" || gitlabDiscoveryImporting) return;
+    clearGitLabDiscoveryListener();
+    resetGitLabDiscoveryState();
+    show($("gitlabDiscoveryResults"), false);
+    show($("gitlabDiscoveryProgress"), false);
+    $("importGitLabCandidatesBtn").disabled = true;
+    setFormMessage($("gitlabDiscoveryMessage"));
+    renderTeamControls();
+  });
+  $("gitlabDiscoveryDialog").addEventListener("cancel", event => {
+    if (gitlabDiscoveryImporting) event.preventDefault();
+  });
+  $("gitlabDiscoveryDialog").addEventListener("close", () => {
+    if ($("gitlabDiscoveryDialog").open) return;
+    clearGitLabDiscoveryListener();
+    resetGitLabDiscoveryState();
+    renderTeamControls();
+  });
   $("requestGitLabDiscoveryBtn").addEventListener(
-    "click",
-    requestGitLabDiscovery
+    "click", () => requestGitLabDiscovery()
   );
   $("importGitLabCandidatesBtn").addEventListener(
     "click",
@@ -1982,7 +2011,8 @@ function renderTeamControls() {
     !canCreateIssue() || !state.sessionId;
 
   $("discoverGitLabIssuesBtn").disabled =
-    !estimationManager || !state.sessionId || gitlabDiscoveryInProgress;
+    !estimationManager || !state.sessionId || gitlabDiscoveryInProgress || gitlabDiscoveryImporting;
+  $("openGitLabIssueUrlBtn").disabled = $("discoverGitLabIssuesBtn").disabled;
 
   $("editSessionBtn").disabled =
     !estimationManager || !state.sessionId;
@@ -5291,12 +5321,19 @@ async function saveIssueChanges() {
 
 
 function clearGitLabDiscoveryListener() {
+  gitlabDiscoveryGeneration += 1;
+  clearTimeout(gitlabDiscoveryWaitTimer);
+  gitlabDiscoveryWaitTimer = null;
   unsubscribe(gitlabDiscoveryUnsubscribe);
   gitlabDiscoveryUnsubscribe = null;
   gitlabDiscoveryJobRef = null;
 }
 
 function resetGitLabDiscoveryState() {
+  gitlabDiscoveryResultContext = null;
+  $("gitlabIssueUrl").disabled = false;
+  $("lookupGitLabIssueBtn").disabled = false;
+  $("requestGitLabDiscoveryBtn").disabled = false;
   gitlabDiscoveryCandidates = [];
   gitlabDiscoveryExisting = [];
   gitlabDiscoveryConflicts = [];
@@ -5327,7 +5364,7 @@ function formatGitLabDiscoveryAssignees(item) {
 }
 
 function renderGitLabDiscoveryStaticItem(item, reason = "") {
-  const url = String(item?.webUrl || "").trim();
+  const url = parseGitLabLookupUrl(item?.webUrl);
   const title = String(item?.title || "Задача без названия");
   const ref = gitLabDiscoveryReference(item);
   const location = String(item?.existingLocation || "").trim();
@@ -5371,7 +5408,7 @@ function updateGitLabDiscoverySelectionUi() {
     : "";
 
   $("importGitLabCandidatesBtn").disabled =
-    !selected.length || gitlabDiscoveryInProgress;
+    !selected.length || gitlabDiscoveryInProgress || gitlabDiscoveryImporting;
 
   selectAll.checked = total > 0 && selected.length === total;
   selectAll.indeterminate = selected.length > 0 && selected.length < total;
@@ -5404,13 +5441,14 @@ function renderGitLabDiscoveryResult(job = {}) {
 
   candidateRoot.innerHTML = gitlabDiscoveryCandidates.length
     ? gitlabDiscoveryCandidates.map((item, index) => {
-        const url = String(item?.webUrl || "").trim();
+        const url = parseGitLabLookupUrl(item?.webUrl);
         const title = String(item?.title || "Задача без названия");
         const labels = Array.isArray(item?.labels) ? item.labels : [];
         const meta = [
           gitLabDiscoveryReference(item),
           gitLabDiscoveryDirectionLabel(item?.direction),
           `Исполнитель: ${formatGitLabDiscoveryAssignees(item)}`,
+          gitlabDiscoveryMode === "url" ? (item.state === "opened" ? "Открыта" : item.state) : null,
           labels.length ? `labels: ${labels.join(", ")}` : null
         ].filter(Boolean).join(" · ");
 
@@ -5428,6 +5466,7 @@ function renderGitLabDiscoveryResult(job = {}) {
                   : escapeHtml(title)}
               </div>
               <div class="gitlab-discovery-item-meta">${escapeHtml(meta)}</div>
+              ${gitlabDiscoveryMode === "url" && item.description ? `<div class="gitlab-discovery-description">${escapeHtml(item.description)}</div>` : ""}
             </div>
           </label>
         `;
@@ -5457,12 +5496,12 @@ function renderGitLabDiscoveryResult(job = {}) {
   conflictRoot.innerHTML = gitlabDiscoveryConflicts
     .map(item => renderGitLabDiscoveryStaticItem(
       item,
-      "конфликт: одновременно Backend и Frontend"
+      item.reason || "конфликт: одновременно Backend и Frontend"
     ))
     .join("");
 
   $("gitlabDiscoveryConflictsSummary").textContent =
-    `Не добавлены — конфликт направления (${gitlabDiscoveryConflicts.length})`;
+    `Не добавлены — ${gitlabDiscoveryMode === "url" ? "причина недоступности" : "конфликт направления"} (${gitlabDiscoveryConflicts.length})`;
   show(
     $("gitlabDiscoveryConflictsDetails"),
     gitlabDiscoveryConflicts.length > 0
@@ -5483,14 +5522,40 @@ function renderGitLabDiscoveryResult(job = {}) {
     "success"
   );
 
+  if (gitlabDiscoveryMode === "url") {
+    $("gitlabDiscoveryExistingDetails").open = gitlabDiscoveryExisting.length > 0;
+    $("gitlabDiscoveryConflictsDetails").open = gitlabDiscoveryConflicts.length > 0;
+    setFormMessage($("gitlabDiscoveryMessage"), gitlabDiscoveryCandidates.length
+      ? "Задача найдена. Проверьте данные и нажмите «Добавить задачу»."
+      : gitlabDiscoveryExisting.length ? "Задача уже добавлена в Team Poker."
+      : "Задача не может быть добавлена: см. причину ниже.", gitlabDiscoveryCandidates.length ? "success" : "error");
+  }
   updateGitLabDiscoverySelectionUi();
 }
 
 function closeGitLabDiscoveryDialog() {
+  if (gitlabDiscoveryImporting) return;
+  clearGitLabDiscoveryListener();
+  resetGitLabDiscoveryState();
   closeDialog("gitlabDiscoveryDialog");
+  renderTeamControls();
 }
 
-function openGitLabDiscoveryDialog() {
+function parseGitLabLookupUrl(value) {
+  const raw = String(value || "").trim();
+  if (!raw || raw.length > 2048) return null;
+  try {
+    const url = new URL(raw);
+    if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return null;
+    const match = url.pathname.match(/^\/(.+)\/-\/issues\/([0-9]+)\/?$/);
+    if (!match || !Number.isSafeInteger(Number(match[2])) || Number(match[2]) <= 0) return null;
+    url.hash = ""; url.search = "";
+    url.pathname = url.pathname.replace(/\/+$/, "");
+    return url.toString();
+  } catch { return null; }
+}
+
+function openGitLabDiscoveryDialog(mode = "bulk") {
   if (!canManageEstimation() || !state.teamId || !state.sessionId) return;
 
   const direction = gitLabDiscoveryDirection();
@@ -5499,6 +5564,16 @@ function openGitLabDiscoveryDialog() {
     return;
   }
 
+  clearGitLabDiscoveryListener();
+  resetGitLabDiscoveryState();
+  gitlabDiscoveryMode = mode === "url" ? "url" : "bulk";
+  const single = gitlabDiscoveryMode === "url";
+  $("gitlabDiscoveryTitle").textContent = single ? "Добавить задачу по ссылке GitLab" : "Найти задачи для оценки";
+  show($("gitlabIssueUrlFields"), single);
+  show($("gitlabDiscoveryToolbar"), !single);
+  show($("requestGitLabDiscoveryBtn"), !single);
+  $("gitlabIssueUrl").value = "";
+  $("importGitLabCandidatesBtn").textContent = single ? "Добавить задачу" : "Добавить выбранные";
   $("gitlabDiscoveryContext").textContent =
     `Текущая сессия: ${currentSession()?.name || "—"} · ${gitLabDiscoveryDirectionLabel(direction)}`;
   setFormMessage($("gitlabDiscoveryMessage"));
@@ -5509,116 +5584,85 @@ function openGitLabDiscoveryDialog() {
   $("gitlabDiscoverySelectAll").indeterminate = false;
   openDialog("gitlabDiscoveryDialog");
 
-  requestGitLabDiscovery();
+  if (single) $("gitlabIssueUrl").focus();
+  else requestGitLabDiscovery();
 }
 
 async function requestGitLabDiscovery() {
-  if (
-    gitlabDiscoveryInProgress
-    || !canManageEstimation()
-    || !state.teamId
-    || !state.sessionId
-  ) return;
-
+  if (gitlabDiscoveryInProgress || gitlabDiscoveryImporting || !canManageEstimation()
+      || !state.teamId || !state.sessionId || !$("gitlabDiscoveryDialog").open) return;
   const direction = gitLabDiscoveryDirection();
-  if (!isValidDevelopmentArea(direction)) {
-    return setFormMessage(
-      $("gitlabDiscoveryMessage"),
-      "Для текущей сессии не определено направление разработки."
-    );
-  }
-
+  if (!isValidDevelopmentArea(direction)) return setFormMessage($("gitlabDiscoveryMessage"), "Для текущей сессии не определено направление разработки.");
+  const single = gitlabDiscoveryMode === "url";
+  const issueUrl = single ? parseGitLabLookupUrl($("gitlabIssueUrl").value) : null;
+  if (single && !issueUrl) return setFormMessage($("gitlabDiscoveryMessage"), "Вставьте корректную ссылку на задачу GitLab (…/-/issues/123).");
   clearGitLabDiscoveryListener();
   resetGitLabDiscoveryState();
+  const generation = gitlabDiscoveryGeneration;
+  const requestTeamId = state.teamId, requestSessionId = state.sessionId;
+  const isCurrent = () => generation === gitlabDiscoveryGeneration && $("gitlabDiscoveryDialog").open
+    && requestTeamId === state.teamId && requestSessionId === state.sessionId;
   gitlabDiscoveryInProgress = true;
   renderTeamControls();
-
   show($("gitlabDiscoveryResults"), false);
   show($("gitlabDiscoveryProgress"), true);
-  $("gitlabDiscoveryProgress").textContent =
-    "Запрос поставлен в очередь. Ожидается Mac-коннектор…";
+  $("gitlabDiscoveryProgress").textContent = "Запрос поставлен в очередь. Ожидается Mac-коннектор…";
   setFormMessage($("gitlabDiscoveryMessage"));
   $("requestGitLabDiscoveryBtn").disabled = true;
+  $("lookupGitLabIssueBtn").disabled = true;
+  $("gitlabIssueUrl").disabled = true;
   $("importGitLabCandidatesBtn").disabled = true;
-
-  try {
-    const actor = currentActorSnapshot();
-    const jobRef = doc(
-      collection(db, "teams", state.teamId, "gitlab_discovery_jobs")
-    );
-
-    await setDoc(jobRef, {
-      schemaVersion: 1,
-      type: "discover_estimation_candidates",
-      status: "pending",
-      teamId: state.teamId,
-      sessionId: state.sessionId,
-      targetDirection: direction,
-      requestedByUid: actor.uid,
-      requestedByEmail: actor.email,
-      requestedByDisplayName: actor.displayName,
-      requestedAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      attempts: 0
-    });
-
-    gitlabDiscoveryJobRef = jobRef;
-    const requestTeamId = state.teamId;
-    const requestSessionId = state.sessionId;
-
-    gitlabDiscoveryUnsubscribe = onSnapshot(
-      jobRef,
-      { includeMetadataChanges: true },
-      snapshot => {
-        if (
-          requestTeamId !== state.teamId
-          || requestSessionId !== state.sessionId
-          || !snapshot.exists()
-        ) return;
-
-        const job = snapshot.data() || {};
-
-        if (job.status === "pending") {
-          $("gitlabDiscoveryProgress").textContent =
-            "Ожидается Mac-коннектор…";
-          return;
-        }
-
-        if (job.status === "processing") {
-          $("gitlabDiscoveryProgress").textContent =
-            "Mac-коннектор запрашивает GitLab и сравнивает задачи с Team_poker…";
-          return;
-        }
-
-        gitlabDiscoveryInProgress = false;
-        $("requestGitLabDiscoveryBtn").disabled = false;
-        renderTeamControls();
-
-        if (job.status === "succeeded") {
-          renderGitLabDiscoveryResult(job);
-          return;
-        }
-
-        if (job.status === "failed") {
-          show($("gitlabDiscoveryProgress"), false);
-          setFormMessage(
-            $("gitlabDiscoveryMessage"),
-            `Ошибка поиска в GitLab: ${job.lastError || "неизвестная ошибка"}`
-          );
-        }
-      },
-      error => {
-        gitlabDiscoveryInProgress = false;
-        $("requestGitLabDiscoveryBtn").disabled = false;
-        renderTeamControls();
-        show($("gitlabDiscoveryProgress"), false);
-        handleError(error, $("gitlabDiscoveryMessage"));
-      }
-    );
-  } catch (error) {
+  const finish = () => {
     gitlabDiscoveryInProgress = false;
     $("requestGitLabDiscoveryBtn").disabled = false;
+    $("lookupGitLabIssueBtn").disabled = false;
+    $("gitlabIssueUrl").disabled = false;
+    clearGitLabDiscoveryListener();
     renderTeamControls();
+  };
+  gitlabDiscoveryWaitTimer = setTimeout(() => {
+    if (isCurrent()) $("gitlabDiscoveryProgress").textContent = "Ответ пока не получен. Проверьте Mac Connector (для поиска по ссылке нужна версия 1.4.31+) и квоту Firestore. Можно закрыть окно; задача не будет добавлена автоматически.";
+  }, 60000);
+  try {
+    const actor = currentActorSnapshot();
+    const jobRef = doc(collection(db, "teams", requestTeamId, "gitlab_discovery_jobs"));
+    await setDoc(jobRef, {
+      schemaVersion: 1,
+      type: single ? "lookup_issue_by_url" : "discover_estimation_candidates",
+      ...(single ? {issueUrl} : {}),
+      status: "pending", teamId: requestTeamId, sessionId: requestSessionId,
+      targetDirection: direction, requestedByUid: actor.uid, requestedByEmail: actor.email,
+      requestedByDisplayName: actor.displayName, requestedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(), attempts: 0
+    });
+    if (!isCurrent()) return;
+    gitlabDiscoveryJobRef = jobRef;
+    gitlabDiscoveryUnsubscribe = onSnapshot(jobRef, {includeMetadataChanges:true}, snapshot => {
+      if (!isCurrent() || !snapshot.exists()) return;
+      const job = snapshot.data() || {};
+      if (job.status === "pending" || job.status === "processing") {
+        $("gitlabDiscoveryProgress").textContent = job.status === "pending" ? "Ожидается Mac-коннектор…"
+          : single ? "Mac-коннектор получает задачу GitLab и проверяет дубли…" : "Mac-коннектор запрашивает GitLab и сравнивает задачи с Team_poker…";
+        return;
+      }
+      if (!["succeeded", "failed"].includes(job.status)) return;
+      finish();
+      if (job.status === "succeeded") {
+        gitlabDiscoveryResultContext = {teamId:requestTeamId, sessionId:requestSessionId, direction, mode:single?"url":"bulk", issueUrl, jobId:jobRef.id};
+        renderGitLabDiscoveryResult(job);
+      } else {
+        show($("gitlabDiscoveryProgress"), false);
+        setFormMessage($("gitlabDiscoveryMessage"), `Ошибка поиска в GitLab: ${job.lastError || "неизвестная ошибка"}`);
+      }
+    }, error => {
+      if (!isCurrent()) return;
+      finish();
+      show($("gitlabDiscoveryProgress"), false);
+      handleError(error, $("gitlabDiscoveryMessage"));
+    });
+  } catch (error) {
+    if (!isCurrent()) return;
+    finish();
     show($("gitlabDiscoveryProgress"), false);
     handleError(error, $("gitlabDiscoveryMessage"));
   }
@@ -5627,6 +5671,11 @@ async function requestGitLabDiscovery() {
 async function importSelectedGitLabCandidates() {
   if (!canManageEstimation() || !state.teamId || !state.sessionId) return;
 
+  const context = gitlabDiscoveryResultContext;
+  if (gitlabDiscoveryImporting || !context || context.teamId !== state.teamId || context.sessionId !== state.sessionId
+      || context.direction !== gitLabDiscoveryDirection() || context.mode !== gitlabDiscoveryMode
+      || (context.mode === "url" && context.issueUrl !== parseGitLabLookupUrl($("gitlabIssueUrl").value))) return;
+  const single = context.mode === "url";
   const indexes = selectedGitLabDiscoveryIndexes();
   const selected = indexes
     .map(index => gitlabDiscoveryCandidates[index])
@@ -5638,7 +5687,7 @@ async function importSelectedGitLabCandidates() {
   if (!isValidDevelopmentArea(direction)) return;
 
   const invalidDirection = selected.find(
-    item => item.direction !== direction
+    item => item.direction !== direction || (single && (!parseGitLabLookupUrl(item.webUrl) || !Number.isSafeInteger(Number(item.issueId)) || Number(item.issueId) <= 0))
   );
   if (invalidDirection) {
     return setFormMessage(
@@ -5647,7 +5696,13 @@ async function importSelectedGitLabCandidates() {
     );
   }
 
-  await withButton(
+  gitlabDiscoveryImporting = true;
+  $("gitlabIssueUrl").disabled = true;
+  $("lookupGitLabIssueBtn").disabled = true;
+  $("requestGitLabDiscoveryBtn").disabled = true;
+  $("closeGitLabDiscoveryBtn").disabled = true;
+  $("cancelGitLabDiscoveryBtn").disabled = true;
+  try { await withButton(
     $("importGitLabCandidatesBtn"),
     "Добавление...",
     async () => {
@@ -5655,14 +5710,21 @@ async function importSelectedGitLabCandidates() {
         const actor = currentActorSnapshot();
         const teamSnapshot = currentTeamSnapshot();
         const session = currentSession();
+        let currentIssues = state.issues;
+        if (single) {
+          const live = await getDocsFromServer(collection(db, "teams", context.teamId, "sessions", context.sessionId, "issues"));
+          if (context !== gitlabDiscoveryResultContext || state.teamId !== context.teamId || state.sessionId !== context.sessionId || !canManageEstimation()) return;
+          currentIssues = live.docs.map(d => d.data());
+        }
         const existingUrls = new Set(
-          state.issues
+          currentIssues
             .map(issue => normalizeGitlabIssueUrl(issue.gitlabUrl))
             .filter(Boolean)
         );
         const fresh = selected.filter(item => {
           const normalized = normalizeGitlabIssueUrl(item.webUrl);
-          return normalized && !existingUrls.has(normalized);
+          return normalized && !existingUrls.has(normalized) && (!single || !currentIssues.some(issue =>
+            Number(issue.gitlabIssueId) > 0 && Number(issue.gitlabIssueId) === Number(item.issueId)));
         });
 
         if (!fresh.length) {
@@ -5691,92 +5753,105 @@ async function importSelectedGitLabCandidates() {
             )
           : 0;
 
-        const batch = writeBatch(db);
         let firstIssueId = null;
+        const singleRef = single ? doc(db, "teams", context.teamId, "sessions", context.sessionId, "issues", `gitlab_lookup_${context.jobId}`) : null;
+        const buildImport = batch => {
+          fresh.forEach((item, index) => {
+            const issueRef = singleRef || doc(
+              collection(
+                db,
+                "teams", state.teamId,
+                "sessions", state.sessionId,
+                "issues"
+              )
+            );
+            const auditRef = createIssueAuditRef();
+            if (!firstIssueId) firstIssueId = issueRef.id;
 
-        fresh.forEach((item, index) => {
-          const issueRef = doc(
-            collection(
-              db,
-              "teams", state.teamId,
-              "sessions", state.sessionId,
-              "issues"
-            )
-          );
-          const auditRef = createIssueAuditRef();
-          if (!firstIssueId) firstIssueId = issueRef.id;
+            const title = String(item.title || "Задача без названия").slice(0, 300);
+            const gitlabUrl = String(item.webUrl || "").trim();
+            const description = String(item.description || "").trim().slice(0, 4000);
 
-          const title = String(item.title || "Задача без названия").slice(0, 300);
-          const gitlabUrl = String(item.webUrl || "").trim();
-          const description = String(item.description || "").trim().slice(0, 4000);
-
-          batch.set(issueRef, {
-            title,
-            gitlabUrl,
-            description: description || null,
-            currentRound: 1,
-            status: "pending",
-            finalEstimate: null,
-            estimatedRole: direction,
-            estimatedTeamId: teamSnapshot.id,
-            estimatedTeamName: teamSnapshot.name,
-            estimateVersion: 0,
-            developmentAreaCapturedAt: serverTimestamp(),
-            sortOrder: minOrder - (fresh.length - index) * 10,
-            gitlabIssueId: Number(item.issueId || 0) || null,
-            gitlabProjectId: Number(item.projectId || 0) || null,
-            gitlabProjectPath: String(item.projectPath || "") || null,
-            gitlabIssueIid: Number(item.issueIid || 0) || null,
-            gitlabImportedAt: serverTimestamp(),
-            createdByUid: actor.uid,
-            createdByEmail: actor.email,
-            createdByDisplayName: actor.displayName,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp()
-          });
-
-          batch.set(
-            auditRef,
-            buildIssueAuditEvent({
-              action: "created",
-              issueId: issueRef.id,
-              issueTitle: title,
-              snapshot: {
-                title,
-                gitlabUrl,
-                description: description || null,
-                source: "gitlab_discovery"
-              }
-            })
-          );
-
-          addGitLabRequiredLabelJobToBatch(
-            batch,
-            {
-              issueId:issueRef.id,
-              issueTitle:title,
-              externalTaskUrl:gitlabUrl,
-              requestedBy:actor
-            }
-          );
-        });
-
-        if (!isValidDevelopmentArea(session?.developmentArea)) {
-          batch.update(
-            doc(db, "teams", state.teamId, "sessions", state.sessionId),
-            {
-              developmentArea: direction,
+            batch.set(issueRef, {
+              title,
+              gitlabUrl,
+              description: description || null,
+              currentRound: 1,
+              status: "pending",
+              finalEstimate: null,
+              estimatedRole: direction,
               estimatedTeamId: teamSnapshot.id,
               estimatedTeamName: teamSnapshot.name,
+              estimateVersion: 0,
               developmentAreaCapturedAt: serverTimestamp(),
+              sortOrder: minOrder - (fresh.length - index) * 10,
+              gitlabIssueId: Number(item.issueId || 0) || null,
+              gitlabProjectId: Number(item.projectId || 0) || null,
+              gitlabProjectPath: String(item.projectPath || "") || null,
+              gitlabIssueIid: Number(item.issueIid || 0) || null,
+              gitlabImportedAt: serverTimestamp(),
+              createdByUid: actor.uid,
+              createdByEmail: actor.email,
+              createdByDisplayName: actor.displayName,
+              createdAt: serverTimestamp(),
               updatedAt: serverTimestamp()
-            }
-          );
+            });
+
+            batch.set(
+              auditRef,
+              buildIssueAuditEvent({
+                action: "created",
+                issueId: issueRef.id,
+                issueTitle: title,
+                snapshot: {
+                  title,
+                  gitlabUrl,
+                  description: description || null,
+                  source: single ? "gitlab_url" : "gitlab_discovery"
+                }
+              })
+            );
+
+            addGitLabRequiredLabelJobToBatch(
+              batch,
+              {
+                issueId:issueRef.id,
+                issueTitle:title,
+                externalTaskUrl:gitlabUrl,
+                requestedBy:actor
+              }
+            );
+          });
+
+          if (!isValidDevelopmentArea(session?.developmentArea)) {
+            batch.update(
+              doc(db, "teams", state.teamId, "sessions", state.sessionId),
+              {
+                developmentArea: direction,
+                estimatedTeamId: teamSnapshot.id,
+                estimatedTeamName: teamSnapshot.name,
+                developmentAreaCapturedAt: serverTimestamp(),
+                updatedAt: serverTimestamp()
+              }
+            );
+          }
+
+        };
+        if (single) {
+          pendingCreatedIssueId = singleRef.id;
+          await runTransaction(db, async transaction => {
+            const existing = await transaction.get(singleRef);
+            if (existing.exists()) throw new Error("Задача уже добавлена в текущую сессию.");
+            if (context !== gitlabDiscoveryResultContext || state.teamId !== context.teamId || state.sessionId !== context.sessionId || !canManageEstimation()) throw new Error("Сессия или права доступа изменились. Повторите поиск.");
+            buildImport(transaction);
+          });
+        } else {
+          const batch = writeBatch(db);
+          buildImport(batch);
+          pendingCreatedIssueId = firstIssueId;
+          await batch.commit();
         }
-
-        pendingCreatedIssueId = firstIssueId;
-        await batch.commit();
-
+        gitlabDiscoveryImporting = false;
         closeGitLabDiscoveryDialog();
         toast(
           `Добавлено задач из GitLab: ${fresh.length}. Label estimate::required поставлен в очередь.`,
@@ -5784,10 +5859,20 @@ async function importSelectedGitLabCandidates() {
           4000
         );
       } catch (error) {
+        pendingCreatedIssueId = null;
         handleError(error, $("gitlabDiscoveryMessage"));
       }
     }
-  );
+  ); } finally {
+    gitlabDiscoveryImporting = false;
+    $("gitlabIssueUrl").disabled = false;
+    $("lookupGitLabIssueBtn").disabled = false;
+    $("requestGitLabDiscoveryBtn").disabled = false;
+    $("closeGitLabDiscoveryBtn").disabled = false;
+    $("cancelGitLabDiscoveryBtn").disabled = false;
+    updateGitLabDiscoverySelectionUi();
+    renderTeamControls();
+  }
 }
 
 async function createIssue() {
