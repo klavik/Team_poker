@@ -11,6 +11,9 @@ import {
 import {
   getFirestore,
   collection,
+  query,
+  where,
+  documentId,
   doc,
   getDoc,
   setDoc,
@@ -26,8 +29,28 @@ let statusRefreshTimer = null;
 let inFlightKey = null;
 
 let deliveryStatusDb = null;
-let deliveryStatusUnsubscribe = null;
-let deliveryStatusTeamId = null;
+let deliveryStatusScope = null;
+const deliveryStatusGroups = new Map();
+const DELIVERY_QUERY_CHUNK = 30;
+const QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
+const WATCH_ERROR_COOLDOWN_MS = 60 * 1000;
+let quotaUntil = 0;
+const calculatorWatchBlockedUntil = new Map();
+let pageSuspended = false;
+
+function watchCooldown(error) {
+  const quota = String(error?.code || "").includes("resource-exhausted")
+    || /quota exceeded|\b429\b/i.test(String(error?.message || ""));
+  const until = Date.now() + (quota ? QUOTA_COOLDOWN_MS : WATCH_ERROR_COOLDOWN_MS);
+  if (quota) quotaUntil = Math.max(quotaUntil, until);
+  return until;
+}
+
+function integrationDatabase() {
+  const app = getApp();
+  const databaseId = window.PLANNING_POKER_CONFIG?.firestoreDatabaseId;
+  return databaseId && databaseId !== "(default)" ? getFirestore(app, databaseId) : getFirestore(app);
+}
 const deliveryStatusSnapshotByIssueId = new Map();
 
 let calculatorSyncDb = null;
@@ -125,7 +148,8 @@ function setStatus(
   text,
   type = "",
   retryHandler = null,
-  retryDisabled = false
+  retryDisabled = false,
+  buttonLabel = "Передать повторно"
 ) {
   const box = ensureStatusBox();
 
@@ -142,7 +166,7 @@ function setStatus(
     const button = document.createElement("button");
     button.type = "button";
     button.className = "team-calculator-retry";
-    button.textContent = "Передать повторно";
+    button.textContent = buttonLabel;
     button.disabled = retryDisabled;
 
     if (retryHandler && !retryDisabled) {
@@ -341,20 +365,18 @@ function renderTeamCalculatorTaskLink(
   link.classList.remove("hidden");
 }
 
-function stopDeliveryStatusSubscription() {
-  if (deliveryStatusUnsubscribe) {
-    try {
-      deliveryStatusUnsubscribe();
-    } catch {
-      // Best-effort cleanup.
-    }
-  }
-
-  deliveryStatusUnsubscribe = null;
-  deliveryStatusTeamId = null;
-  deliveryStatusSnapshotByIssueId.clear();
+function stopDeliveryGroup(group) {
+  group.generation += 1;
+  if (group.unsubscribe) group.unsubscribe();
+  group.unsubscribe = null;
 }
 
+function stopDeliveryStatusSubscription() {
+  for (const group of deliveryStatusGroups.values()) stopDeliveryGroup(group);
+  deliveryStatusGroups.clear();
+  deliveryStatusScope = null;
+  deliveryStatusSnapshotByIssueId.clear();
+}
 
 function deliveryStatusDescriptors() {
   const api = window.TeamPokerIntegration;
@@ -423,6 +445,9 @@ function currentTaskLocationFromHash() {
           issueId
         };
       }
+      // A loaded application with no selected issue is authoritative.
+      // The old URL may still refer to the previous session.
+      return null;
     }
   } catch (error) {
     console.warn(
@@ -749,8 +774,7 @@ function calculatorSyncDatabase() {
     return calculatorSyncDb;
   }
 
-  const app = getApp();
-  calculatorSyncDb = getFirestore(app);
+  calculatorSyncDb = integrationDatabase();
   return calculatorSyncDb;
 }
 
@@ -800,14 +824,19 @@ function watchCalculatorSyncJob(
     !jobRef
     || !payload
     || calculatorSyncJobUnsubscribers.has(key)
+    || pageSuspended || document.hidden
+    || Date.now() < Math.max(quotaUntil, calculatorWatchBlockedUntil.get(key) || 0)
   ) {
     return;
   }
 
+  const userUid = currentUser?.uid;
   const unsubscribe = onSnapshot(
     jobRef,
+    { includeMetadataChanges: true },
     snapshot => {
-      if (!snapshot.exists()) {
+      if (currentUser?.uid !== userUid || calculatorSyncJobUnsubscribers.get(key) !== unsubscribe) return;
+      if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites || !snapshot.exists()) {
         return;
       }
 
@@ -914,14 +943,15 @@ function watchCalculatorSyncJob(
       }
     },
     error => {
-      /*
-        Ошибка realtime-listener не означает ошибку самой передачи.
-        Firestore автоматически переподключится.
-      */
-      console.error(
-        "Ошибка наблюдения за очередью Team_calculator",
-        error
-      );
+      if (calculatorSyncJobUnsubscribers.get(key) !== unsubscribe) return;
+      stopCalculatorSyncJobWatch(key);
+      calculatorWatchBlockedUntil.set(key, watchCooldown(error));
+      // A terminal listener error is not a failed integration job.
+      // Keep the stored pending status and recover only on an explicit event.
+      console.error("Ошибка наблюдения за очередью Team_calculator", error);
+      if (currentPayloadKey() === key) {
+        setStatus("Не удалось наблюдать за очередью Team_calculator. Статус передачи неизвестен; проверьте позже.", "warn", renderCurrentState, false, "Проверить статус");
+      }
     }
   );
 
@@ -1048,7 +1078,6 @@ function renderCurrentState() {
         : null
     );
 
-    scheduleDeliveryStatusRefresh(500);
     return;
   }
 
@@ -1066,6 +1095,10 @@ function renderCurrentState() {
       canManualRetry()
     );
 
+    if (Date.now() < Math.max(quotaUntil, calculatorWatchBlockedUntil.get(key) || 0)) {
+      setStatus("Проверка очереди Team_calculator временно приостановлена; статус передачи неизвестен.", "warn", renderCurrentState, false, "Проверить статус");
+      return;
+    }
     ensureCurrentSyncJobWatch(
       payload,
       stored
@@ -1573,124 +1606,92 @@ function renderDeliveryStatusSnapshot() {
   }
 
   applyDeliveryStatuses(statuses, {
-    state: "ok",
+    state: [...deliveryStatusGroups.values()].some(group => group.failed) ? "error" : "ok",
     syncedAt: new Date().toISOString(),
-    error: null,
+    error: [...deliveryStatusGroups.values()].some(group => group.failed) ? "Часть статусов временно недоступна" : null,
     transport: "firestore"
   });
 }
 
-function syncDeliveryStatuses() {
-  const descriptors = deliveryStatusDescriptors();
-
-  if (!currentUser) {
-    stopDeliveryStatusSubscription();
-
-    applyDeliveryStatuses([], {
-      state: "idle",
-      syncedAt: null,
-      error: null,
-      transport: "firestore"
-    });
-
-    return;
-  }
-
-  const teamId = String(
-    descriptors[0]?.teamId || ""
-  ).trim();
-
-  if (!teamId) {
-    stopDeliveryStatusSubscription();
-
-    applyDeliveryStatuses([], {
-      state: "ok",
-      syncedAt: new Date().toISOString(),
-      error: null,
-      transport: "firestore"
-    });
-
-    return;
-  }
-
-  if (
-    deliveryStatusUnsubscribe
-    && deliveryStatusTeamId === teamId
-  ) {
-    renderDeliveryStatusSnapshot();
-    return;
-  }
-
-  stopDeliveryStatusSubscription();
-
-  try {
-    const app = getApp();
-
-    deliveryStatusDb =
-      deliveryStatusDb || getFirestore(app);
-
-    const statusRef = collection(
-      deliveryStatusDb,
-      "teams",
-      teamId,
-      configuredStatusCollection()
-    );
-
-    deliveryStatusTeamId = teamId;
-
-    deliveryStatusUnsubscribe = onSnapshot(
-      statusRef,
-      snapshot => {
-        deliveryStatusSnapshotByIssueId.clear();
-
-        for (const docSnapshot of snapshot.docs) {
-          const data = docSnapshot.data() || {};
-          const issueId = String(
-            data.issueId || docSnapshot.id
-          ).trim();
-
-          if (!issueId) continue;
-
-          deliveryStatusSnapshotByIssueId.set(
-            issueId,
-            {
-              ...data,
-              issueId
-            }
-          );
-        }
-
-        renderDeliveryStatusSnapshot();
-
-        /*
-          Обновляем и основной статус в открытой карточке.
-          Раньше realtime delivery_status обновлял только
-          статусы списка задач, а карточка продолжала
-          опираться на localStorage.
-        */
-        renderCurrentState();
-      },
-      error => {
-        console.error(
-          "Ошибка чтения статусов Team_calculator из Firestore Team_poker",
-          error
-        );
-
-        /*
-          Последнее успешно полученное состояние не стираем.
-          Firestore listener сам переподключится после
-          восстановления соединения.
-        */
-      }
-    );
-  } catch (error) {
-    console.error(
-      "Не удалось запустить realtime-статусы Team_calculator",
-      error
-    );
-  }
+function scopeFor(descriptors) {
+  if (!currentUser || !descriptors.length) return null;
+  const first = descriptors[0];
+  if (!first.teamId || !first.sessionId) return null;
+  return JSON.stringify([currentUser.uid, first.teamId, first.sessionId]);
 }
 
+function syncDeliveryStatuses({ recover = false } = {}) {
+  const descriptors = deliveryStatusDescriptors();
+  const scope = scopeFor(descriptors);
+  if (scope !== deliveryStatusScope) {
+    stopDeliveryStatusSubscription();
+    deliveryStatusScope = scope;
+  }
+  if (!scope) {
+    applyDeliveryStatuses([], { state: currentUser ? "ok" : "idle", transport: "firestore" });
+    return;
+  }
+  const teamId = descriptors[0].teamId;
+  const sessionId = descriptors[0].sessionId;
+  const ids = [...new Set(descriptors.filter(d => d.teamId === teamId && d.sessionId === sessionId)
+    .map(d => String(d.issueId)))].sort();
+  const wanted = new Map();
+  for (let i = 0; i < ids.length; i += DELIVERY_QUERY_CHUNK) {
+    const chunk = ids.slice(i, i + DELIVERY_QUERY_CHUNK);
+    wanted.set(JSON.stringify(chunk), chunk);
+  }
+  for (const [key, group] of deliveryStatusGroups) {
+    if (!wanted.has(key)) {
+      stopDeliveryGroup(group);
+      deliveryStatusGroups.delete(key);
+      for (const id of group.ids) deliveryStatusSnapshotByIssueId.delete(id);
+    }
+  }
+  for (const [key, chunk] of wanted) {
+    let group = deliveryStatusGroups.get(key);
+    if (!group) {
+      group = { ids: chunk, unsubscribe: null, generation: 0, blockedUntil: 0, failed: false };
+      deliveryStatusGroups.set(key, group);
+    }
+    if (group.unsubscribe || pageSuspended || document.hidden || Date.now() < Math.max(quotaUntil, group.blockedUntil)
+      || (group.failed && !recover)) continue;
+    group.failed = false;
+    const generation = ++group.generation;
+    const valid = () => deliveryStatusScope === scope && scopeFor(deliveryStatusDescriptors()) === scope
+      && deliveryStatusGroups.get(key) === group && group.generation === generation;
+    try {
+      deliveryStatusDb = deliveryStatusDb || integrationDatabase();
+      const statusRef = query(collection(deliveryStatusDb, "teams", teamId, configuredStatusCollection()),
+        where(documentId(), "in", chunk));
+      group.unsubscribe = onSnapshot(statusRef, { includeMetadataChanges: true }, snapshot => {
+        if (!valid()) return;
+        // Do not clear already-known values on an incomplete cache snapshot.
+        if (!snapshot.metadata.fromCache) {
+          for (const id of chunk) deliveryStatusSnapshotByIssueId.delete(id);
+        }
+        for (const docSnapshot of snapshot.docs) {
+          const data = docSnapshot.data() || {};
+          deliveryStatusSnapshotByIssueId.set(docSnapshot.id, { ...data, issueId: docSnapshot.id });
+        }
+        renderDeliveryStatusSnapshot();
+        renderCurrentState();
+      }, error => {
+        if (!valid()) return;
+        stopDeliveryGroup(group);
+        group.failed = true;
+        group.blockedUntil = watchCooldown(error);
+        console.error("Ошибка чтения статусов Team_calculator", error);
+        renderDeliveryStatusSnapshot();
+      });
+    } catch (error) {
+      stopDeliveryGroup(group);
+      group.failed = true;
+      group.blockedUntil = watchCooldown(error);
+      console.error("Не удалось запустить realtime-статусы Team_calculator", error);
+    }
+  }
+  renderDeliveryStatusSnapshot();
+}
 
 function scheduleDeliveryStatusRefresh(delay = 250) {
   if (statusRefreshTimer) {
@@ -1698,7 +1699,7 @@ function scheduleDeliveryStatusRefresh(delay = 250) {
   }
 
   statusRefreshTimer = window.setTimeout(
-    () => syncDeliveryStatuses({ force: true }),
+    () => { statusRefreshTimer = null; syncDeliveryStatuses(); },
     delay
   );
 }
@@ -1731,6 +1732,11 @@ async function start() {
     const auth = getAuth(app);
 
     onAuthStateChanged(auth, user => {
+      if (currentUser?.uid !== user?.uid) {
+        stopDeliveryStatusSubscription();
+        for (const key of [...calculatorSyncJobUnsubscribers.keys()]) stopCalculatorSyncJobWatch(key);
+        calculatorWatchBlockedUntil.clear();
+      }
       currentUser = user || null;
       refreshIntegrationUi();
       scheduleDeliveryStatusRefresh(100);
@@ -1759,6 +1765,7 @@ async function start() {
     window.addEventListener(
       "team-poker:issues-changed",
       () => {
+        if (scopeFor(deliveryStatusDescriptors()) !== deliveryStatusScope) stopDeliveryStatusSubscription();
         renderDeliveryStatusSnapshot();
         renderCurrentState();
         scheduleDeliveryStatusRefresh(200);
@@ -1769,26 +1776,33 @@ async function start() {
     // TeamCalculatorIntegration.syncPayload() после фиксации
     // или при специальном действии переноса.
 
-    window.addEventListener(
-      "beforeunload",
-      () => {
-        if (statusRefreshTimer) {
-          clearTimeout(statusRefreshTimer);
-        }
-        stopDeliveryStatusSubscription();
-
-        for (
-          const key
-          of [...calculatorSyncJobUnsubscribers.keys()]
-        ) {
-          stopCalculatorSyncJobWatch(key);
-        }
-      },
-      { once: true }
-    );
+    const suspend = () => {
+      if (statusRefreshTimer) clearTimeout(statusRefreshTimer);
+      statusRefreshTimer = null;
+      for (const group of deliveryStatusGroups.values()) stopDeliveryGroup(group);
+      for (const key of [...calculatorSyncJobUnsubscribers.keys()]) stopCalculatorSyncJobWatch(key);
+    };
+    const recover = () => {
+      if (document.hidden || pageSuspended) return;
+      syncDeliveryStatuses({ recover: true });
+      renderCurrentState();
+    };
+    // Stable realtime list/job listeners do not poll. Keep them through a
+    // normal tab switch to avoid re-reading the whole visible session on focus.
+    // New listeners are deferred while hidden; pagehide still cleans up all.
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) recover();
+    });
+    window.addEventListener("online", recover);
+    window.addEventListener("team-poker:refresh-delivery-status", recover);
+    window.addEventListener("pagehide", () => { pageSuspended = true; suspend(); });
+    window.addEventListener("pageshow", event => {
+      pageSuspended = false;
+      if (event.persisted) recover();
+    });
 
     refreshIntegrationUi();
-    syncDeliveryStatuses({ force: true });
+    syncDeliveryStatuses();
   } catch (error) {
     console.error(error);
     setStatus(

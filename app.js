@@ -1574,6 +1574,7 @@ function buildTaskLink(teamId = state.teamId, sessionId = state.sessionId, issue
 
 function syncCurrentTaskLink() {
   if (pendingTaskLink || !state.teamId || !state.sessionId || !state.issueId) {
+    window.dispatchEvent(new CustomEvent("team-poker:task-changed"));
     return;
   }
 
@@ -1911,6 +1912,7 @@ function selectTeam(teamId) {
   state.issues = [];
   state.issueId = null;
   state.issue = null;
+  notifyCalculatorIssuesChanged();
 
   localStorage.setItem("planningPoker.firebase.teamId", state.teamId || "");
   renderTeams();
@@ -1948,6 +1950,7 @@ function resetTeamDependentState() {
   state.issues = [];
   state.issueId = null;
   state.issue = null;
+  notifyCalculatorIssuesChanged();
 
   renderMembers();
   renderSessions();
@@ -2633,6 +2636,7 @@ function startSessionsListener() {
         state.issues = [];
         state.issueId = null;
         state.issue = null;
+        notifyCalculatorIssuesChanged();
         renderIssues();
         show($("welcomeCard"));
         show($("issueCard"), false);
@@ -2696,6 +2700,7 @@ function selectSession(sessionId) {
   state.issues = [];
   state.issueId = null;
   state.issue = null;
+  notifyCalculatorIssuesChanged();
 
   if (state.teamId) {
     localStorage.setItem(`planningPoker.firebase.sessionId.${state.teamId}`, state.sessionId || "");
@@ -3870,6 +3875,7 @@ async function requestTaskStatusesRefresh() {
     return;
   }
 
+  window.dispatchEvent(new CustomEvent("team-poker:refresh-delivery-status"));
   clearDeliveryStatusRefreshListener();
 
   deliveryStatusRefreshInProgress = true;

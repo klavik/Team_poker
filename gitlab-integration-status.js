@@ -11,7 +11,8 @@ import {
 import {
   getFirestore,
   doc,
-  getDoc,
+  getDocFromServer,
+  onSnapshot,
   setDoc,
   updateDoc,
   serverTimestamp
@@ -20,14 +21,17 @@ import {
 const config =
   window.GITLAB_CONNECTOR_INTEGRATION || {};
 
-const POLL_INTERVAL_MS = 1600;
 const RETRY_DELAY_MS = 30000;
 
 let currentUser = null;
 let db = null;
-let timer = null;
-let inFlightKey = null;
-let lastRetryAt = 0;
+const QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
+const ERROR_COOLDOWN_MS = 60 * 1000;
+const lastRetryByKey = new Map();
+let active = null;
+let quotaUntil = 0;
+let scheduled = false;
+let pageSuspended = false;
 
 function addStyles() {
   if (document.getElementById("gitlabConnectorStatusStyle")) {
@@ -108,7 +112,8 @@ function setStatus(
   text,
   type = "",
   retryHandler = null,
-  retryDisabled = false
+  retryDisabled = false,
+  refreshHandler = null
 ) {
   const box = ensureBox();
   if (!box) return;
@@ -131,6 +136,15 @@ function setStatus(
     }
 
     box.appendChild(document.createElement("br"));
+    box.appendChild(button);
+  }
+  if (refreshHandler) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "gitlab-retry";
+    button.style.marginLeft = "8px";
+    button.textContent = "Проверить статус";
+    button.addEventListener("click", refreshHandler);
     box.appendChild(button);
   }
 }
@@ -201,32 +215,156 @@ function humanDate(value) {
     : "";
 }
 
-async function retryJob(ref, descriptor) {
-  if (!canManualRetry()) {
-    setStatus(
-      "Повторная передача доступна Администратору и Тимлиду.",
-      "error"
-    );
+function descriptorKey(descriptor) {
+  return JSON.stringify([currentUser?.uid, descriptor.teamId,
+    descriptor.collectionName || "gitlab_jobs", descriptor.id]);
+}
+
+function isCurrent(entry) {
+  const descriptor = currentDescriptor();
+  return active === entry && Boolean(currentUser && descriptor)
+    && descriptorKey(descriptor) === entry.key;
+}
+
+function stopWatch(entry) {
+  if (!entry) return;
+  entry.generation += 1;
+  const unsubscribe = entry.unsubscribe;
+  entry.unsubscribe = null;
+  if (unsubscribe) unsubscribe();
+}
+
+function clearActive() {
+  stopWatch(active);
+  active = null;
+}
+
+function isQuotaError(error) {
+  return String(error?.code || "").includes("resource-exhausted")
+    || /quota exceeded|\b429\b/i.test(String(error?.message || ""));
+}
+
+function recordError(entry, error) {
+  const quota = isQuotaError(error);
+  if (quota) quotaUntil = Math.max(quotaUntil, Date.now() + QUOTA_COOLDOWN_MS);
+  entry.blockedUntil = Date.now() + (quota ? QUOTA_COOLDOWN_MS : ERROR_COOLDOWN_MS);
+  entry.error = quota
+    ? "Лимит чтения Firestore исчерпан. Проверка приостановлена; повторите позже."
+    : `Не удалось получить статус задания GitLab: ${error?.message || error}.`;
+}
+
+function paint(entry) {
+  if (!isCurrent(entry)) return;
+  const descriptor = entry.descriptor;
+  const retry = canManualRetry() ? () => retryJob(entry) : null;
+  const refresh = () => refreshStatus(entry);
+  if (entry.retrying) {
+    setStatus("Повторная передача в GitLab запрашивается…", "warn", null, Boolean(retry));
     return;
   }
-
-  const now = Date.now();
-
-  if (now - lastRetryAt < RETRY_DELAY_MS) {
-    setStatus(
-      "Повторная передача уже запрошена. Подождите немного.",
-      "warn",
-      null,
-      true
-    );
+  if (entry.error || Date.now() < quotaUntil) {
+    const suffix = entry.job?.status === "succeeded" ? " Последний известный статус: передано." : "";
+    setStatus((entry.error || "Лимит Firestore: проверка временно приостановлена.") + suffix,
+      "error", null, false, refresh);
     return;
   }
+  if (!entry.seen) {
+    setStatus("Проверяется статус задания GitLab…", "warn", null, false, refresh);
+    return;
+  }
+  if (!entry.job) {
+    setStatus("Для этой зафиксированной оценки ещё нет задания GitLab.", "warn", retry, false, refresh);
+    return;
+  }
+  const job = entry.job;
+  if (job.status === "pending" || job.status === "processing") {
+    setStatus(job.status === "processing" ? "Mac-коннектор передаёт оценку в GitLab…"
+      : "Ожидает Mac-коннектор. Включите MacBook и подключите корпоративный VPN.",
+      "warn", null, Boolean(retry));
+    return;
+  }
+  if (job.status === "succeeded") {
+    const completedAt = humanDate(job.completedAt);
+    const estimate = job.gitlabResult?.humanTimeEstimate || `${descriptor.finalEstimate} д.`;
+    setStatus(`Передано в GitLab: ${estimate}; метка ${job.gitlabLabel || "estimate::done"} установлена`
+      + (completedAt ? ` · ${completedAt}` : ""), "ok", retry, false, refresh);
+    return;
+  }
+  if (job.status === "failed") {
+    setStatus(`Ошибка передачи в GitLab: ${job.lastError || "неизвестная ошибка"}`,
+      "error", retry, false, refresh);
+    return;
+  }
+  setStatus(`Неизвестный статус задания GitLab: ${job.status || "—"}.`, "warn", null, false, refresh);
+}
 
-  lastRetryAt = now;
-
+function watch(entry) {
+  if (!isCurrent(entry) || entry.unsubscribe || entry.retrying || entry.terminal
+      || pageSuspended || document.hidden) return;
+  if (Date.now() < Math.max(quotaUntil, entry.blockedUntil)) {
+    paint(entry);
+    return;
+  }
+  entry.error = null;
+  const generation = ++entry.generation;
+  const valid = () => isCurrent(entry) && entry.generation === generation;
   try {
-    const snapshot = await getDoc(ref);
+    entry.unsubscribe = onSnapshot(jobReference(entry.descriptor), { includeMetadataChanges: true }, snapshot => {
+      if (!valid()) return;
+      // Cache or local writes may show an old terminal status just before a retry.
+      // Only a confirmed server snapshot may terminate observation.
+      if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
+      entry.seen = true;
+      entry.job = snapshot.exists() ? snapshot.data() : null;
+      entry.error = null;
+      entry.terminal = ["succeeded", "failed"].includes(entry.job?.status);
+      if (entry.terminal) stopWatch(entry);
+      paint(entry);
+    }, error => {
+      if (!valid()) return;
+      stopWatch(entry);
+      recordError(entry, error);
+      console.error("GitLab status listener stopped", error);
+      paint(entry);
+    });
+  } catch (error) {
+    stopWatch(entry);
+    recordError(entry, error);
+  }
+  paint(entry);
+}
 
+function refreshStatus(entry) {
+  if (!isCurrent(entry) || entry.retrying || document.hidden || pageSuspended) return;
+  if (entry.unsubscribe && !entry.seen) return;
+  if (Date.now() < Math.max(quotaUntil, entry.blockedUntil)) {
+    paint(entry);
+    return;
+  }
+  stopWatch(entry);
+  entry.terminal = false;
+  entry.error = null;
+  entry.seen = false;
+  watch(entry);
+}
+
+async function retryJob(entry) {
+  if (!isCurrent(entry) || !canManualRetry() || entry.retrying) return;
+  if (Date.now() < Math.max(quotaUntil, entry.blockedUntil)) { paint(entry); return; }
+  const now = Date.now();
+  if (now - (lastRetryByKey.get(entry.key) ?? -Infinity) < RETRY_DELAY_MS) return;
+  lastRetryByKey.set(entry.key, now);
+  if (lastRetryByKey.size > 200) lastRetryByKey.delete(lastRetryByKey.keys().next().value);
+  const descriptor = entry.descriptor;
+  const ref = jobReference(descriptor);
+  const user = currentUser;
+  entry.retrying = true;
+  stopWatch(entry);
+  paint(entry);
+  try {
+    const snapshot = await getDocFromServer(ref);
+    // Do not write to a stale task or under a different user after navigation.
+    if (!isCurrent(entry) || !canManualRetry()) return;
     if (!snapshot.exists()) {
       await setDoc(ref, {
         schemaVersion: 1,
@@ -250,11 +388,11 @@ async function retryJob(ref, descriptor) {
           descriptor.externalTaskUrl
         ),
 
-        requestedByUid: currentUser.uid,
-        requestedByEmail: currentUser.email || "",
+        requestedByUid: user.uid,
+        requestedByEmail: user.email || "",
         requestedByDisplayName:
-          currentUser.displayName
-          || currentUser.email
+          user.displayName
+          || user.email
           || "",
         requestedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -264,14 +402,9 @@ async function retryJob(ref, descriptor) {
       const job = snapshot.data() || {};
 
       if (["pending", "processing"].includes(job.status)) {
-        setStatus(
-          job.status === "processing"
-            ? "Mac-коннектор уже передаёт оценку в GitLab…"
-            : "Оценка уже ожидает Mac-коннектор.",
-          "warn",
-          null,
-          true
-        );
+        entry.job = job;
+        entry.seen = true;
+        entry.terminal = false;
         return;
       }
 
@@ -285,11 +418,11 @@ async function retryJob(ref, descriptor) {
         status: "pending",
         lastError: null,
         nextAttemptAt: null,
-        retryRequestedByUid: currentUser.uid,
-        retryRequestedByEmail: currentUser.email || "",
+        retryRequestedByUid: user.uid,
+        retryRequestedByEmail: user.email || "",
         retryRequestedByDisplayName:
-          currentUser.displayName
-          || currentUser.email
+          user.displayName
+          || user.email
           || "",
         retryRequestedAt: serverTimestamp(),
         requestedAt: serverTimestamp(),
@@ -297,171 +430,99 @@ async function retryJob(ref, descriptor) {
       });
     }
 
-    setStatus(
-      "Повторная передача в GitLab поставлена в очередь.",
-      "warn",
-      null,
-      true
-    );
+    entry.job = { status: "pending" };
+    entry.seen = true;
+    entry.terminal = false;
+    entry.error = null;
   } catch (error) {
     console.error(error);
-    setStatus(
-      `Не удалось повторно поставить задание GitLab в очередь: ${
-        error?.message || error
-      }.`,
-      "error",
-      () => retryJob(ref, descriptor)
-    );
+    recordError(entry, error);
+    entry.terminal = false;
+  } finally {
+    entry.retrying = false;
+    if (isCurrent(entry)) {
+      paint(entry);
+      watch(entry);
+    }
   }
 }
 
-async function render() {
-  if (!configured()) {
-    setStatus(
-      "GitLab-интеграция отключена или не настроена: проверьте gitlab-integration-config.js.",
-      "error"
-    );
-    return;
-  }
-
-  if (!currentUser || !db) {
-    setStatus(
-      "Войдите в Team_poker, чтобы видеть статус GitLab."
-    );
-    return;
-  }
-
+function render() {
   const descriptor = currentDescriptor();
-
-  if (!descriptor) {
-    setStatus(
-      "После фиксации оценки задача будет автоматически поставлена в очередь GitLab."
-    );
+  if (!configured() || !currentUser || !db || !descriptor) {
+    clearActive();
+    setStatus(!configured()
+      ? "GitLab-интеграция отключена или не настроена: проверьте gitlab-integration-config.js."
+      : !currentUser || !db ? "Войдите в Team_poker, чтобы видеть статус GitLab."
+      : "После фиксации оценки задача будет автоматически поставлена в очередь GitLab.",
+      !configured() ? "error" : "");
     return;
   }
-
-  const key = [
-    descriptor.teamId,
-    descriptor.id
-  ].join(":");
-
-  if (inFlightKey === key) return;
-  inFlightKey = key;
-
-  try {
-    const ref = jobReference(descriptor);
-    const snapshot = await getDoc(ref);
-
-    if (!snapshot.exists()) {
-      setStatus(
-        "Для этой зафиксированной оценки ещё нет задания GitLab.",
-        "warn",
-        canManualRetry()
-          ? () => retryJob(ref, descriptor)
-          : null
-      );
-      return;
-    }
-
-    const job = snapshot.data();
-
-    if (job.status === "pending") {
-      setStatus(
-        "Ожидает Mac-коннектор. Включите MacBook и подключите корпоративный VPN.",
-        "warn",
-        null,
-        canManualRetry()
-      );
-      return;
-    }
-
-    if (job.status === "processing") {
-      setStatus(
-        "Mac-коннектор передаёт оценку в GitLab…",
-        "warn",
-        null,
-        canManualRetry()
-      );
-      return;
-    }
-
-    if (job.status === "succeeded") {
-      const completedAt = humanDate(job.completedAt);
-      const estimate =
-        job.gitlabResult?.humanTimeEstimate
-        || `${descriptor.finalEstimate} д.`;
-
-      setStatus(
-        `Передано в GitLab: ${estimate}; метка ${job.gitlabLabel || "estimate::done"} установлена`
-        + (completedAt ? ` · ${completedAt}` : ""),
-        "ok",
-        canManualRetry()
-          ? () => retryJob(ref, descriptor)
-          : null
-      );
-      return;
-    }
-
-    if (job.status === "failed") {
-      setStatus(
-        `Ошибка передачи в GitLab: ${job.lastError || "неизвестная ошибка"}`,
-        "error",
-        canManualRetry()
-          ? () => retryJob(ref, descriptor)
-          : null
-      );
-      return;
-    }
-
-    setStatus(
-      `Неизвестный статус задания GitLab: ${job.status || "—"}.`,
-      "warn"
-    );
-  } catch (error) {
-    console.error(error);
-    setStatus(
-      "Не удалось получить статус задания GitLab.",
-      "error"
-    );
-  } finally {
-    inFlightKey = null;
+  const key = descriptorKey(descriptor);
+  if (active?.key !== key) {
+    clearActive();
+    active = { key, descriptor, generation: 0, unsubscribe: null,
+      seen: false, job: null, terminal: false, retrying: false,
+      error: null, blockedUntil: 0 };
+  } else {
+    active.descriptor = descriptor;
   }
+  paint(active);
+  // Repeated UI renders cannot restart a failed listener: only explicit
+  // refresh, a visibility/network event, or changing the task can do so.
+  if (!active.error) watch(active);
 }
 
 function schedule() {
-  clearInterval(timer);
-  render();
-  timer = setInterval(render, POLL_INTERVAL_MS);
+  if (scheduled) return;
+  scheduled = true;
+  queueMicrotask(() => { scheduled = false; render(); });
 }
 
-if (!getApps().length) {
-  setStatus(
-    "Firebase ещё не инициализирован. Обновите страницу.",
-    "error"
-  );
-} else {
+function resume() {
+  if (document.hidden || pageSuspended) return;
+  if (active && isCurrent(active)) {
+    if (!active.terminal && !active.unsubscribe) refreshStatus(active);
+    else paint(active);
+  } else schedule();
+}
+
+async function start() {
+  // app.js may initialize Firebase asynchronously before the first auth event.
+  for (let attempt = 0; !getApps().length && attempt < 100; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  if (!getApps().length) {
+    setStatus("Firebase ещё не инициализирован. Обновите страницу.", "error");
+    return;
+  }
   const app = getApp();
-  const auth = getAuth(app);
-
-  const databaseId =
-    window.PLANNING_POKER_CONFIG?.firestoreDatabaseId;
-
-  db = databaseId && databaseId !== "(default)"
-    ? getFirestore(app, databaseId)
-    : getFirestore(app);
-
-  onAuthStateChanged(auth, user => {
+  const databaseId = window.PLANNING_POKER_CONFIG?.firestoreDatabaseId;
+  db = databaseId && databaseId !== "(default)" ? getFirestore(app, databaseId) : getFirestore(app);
+  onAuthStateChanged(getAuth(app), user => {
+    if (currentUser?.uid !== user?.uid) clearActive();
     currentUser = user;
     schedule();
   });
-
-  window.addEventListener(
-    "hashchange",
-    () => setTimeout(render, 0)
-  );
-
-  document.addEventListener(
-    "click",
-    () => setTimeout(render, 100)
-  );
+  for (const event of ["hashchange", "team-poker:task-changed", "team-poker:issues-changed"]) {
+    window.addEventListener(event, schedule);
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopWatch(active);
+    else resume();
+  });
+  window.addEventListener("online", () => {
+    if (active?.error || (active && !active.unsubscribe && !active.terminal)) resume();
+  });
+  window.addEventListener("pagehide", () => { pageSuspended = true; stopWatch(active); });
+  window.addEventListener("pageshow", event => {
+    pageSuspended = false;
+    if (event.persisted) resume();
+  });
+  schedule();
 }
+
+start().catch(error => {
+  console.error(error);
+  setStatus("Не удалось запустить интеграцию GitLab.", "error");
+});
