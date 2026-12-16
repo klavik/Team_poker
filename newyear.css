@@ -1,0 +1,53 @@
+/* Team_poker 1.3.19n — removable seasonal presentation only. */
+body.ny-theme {
+  --background: #eaf3f1;
+  --border: #d3e2dd;
+  --surface-soft: #f7fbf9;
+  --shadow: 0 8px 26px rgba(20,65,56,.08);
+  background-color: var(--background);
+  background-image: radial-gradient(circle at 12px 18px,#fff 0 2px,transparent 2.8px),radial-gradient(circle at 43px 49px,rgba(255,255,255,.9) 0 1.5px,transparent 2.3px),linear-gradient(145deg,#e7f2ef,#f4f8fc 56%,#e8f2ef);
+  background-size: 87px 92px,113px 127px,100% 100%;
+  background-attachment: fixed;
+}
+.ny-theme .app-header {
+  background: linear-gradient(110deg,#123b35,#1a5345 65%,#153d37);
+  border-bottom: 3px solid #d6ad66;
+  box-shadow: 0 4px 16px #163c3622;
+}
+.ny-theme .header-inner { position: relative; padding-top: 15px; padding-bottom: 13px; }
+.ny-theme .header-inner h1 { color:#fff9ed; }
+.ny-theme .header-inner p,.ny-theme .user-email { color:#d5e9e2; }
+.ny-theme .app-version { color:#ffe0a2; opacity:1; white-space:nowrap; }
+.ny-theme .brand-logo { box-shadow:0 0 0 2px #e6bf78,0 4px 14px #0003; }
+.ny-theme .brand-block { flex: 1 1 auto; }
+.ny-theme .brand-copy { flex: 0 1 auto; }
+.ny-theme .user-box { flex:0 1 auto; }
+.ny-theme .app-header .button.secondary { background:#f3f8f4; color:#204b40; }
+.ny-theme .app-header .button.secondary:hover { background:#ffe9bd; }
+.ny-theme .header-inner::before {
+  content:""; position:absolute; left:12px;right:12px;top:0;height:9px;pointer-events:none;
+  background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 144 10'%3E%3Cpath d='M0 0Q24 8 48 0T96 0T144 0' fill='none' stroke='%237fa994' stroke-width='1.1'/%3E%3Cpath d='M24 3V5M72 3V5M120 3V5' stroke='%237fa994'/%3E%3Cellipse cx='24' cy='6.5' rx='2.7' ry='3' fill='%23f0cc75'/%3E%3Cellipse cx='72' cy='6.5' rx='2.7' ry='3' fill='%23e77a77'/%3E%3Cellipse cx='120' cy='6.5' rx='2.7' ry='3' fill='%239de0c2'/%3E%3C/svg%3E") 0 0/144px 10px repeat-x;
+  opacity:.95;
+}
+.ny-header-celebration { display:flex;align-items:center;gap:8px;flex:0 0 auto; }
+.ny-header-art { display:block;width:162px;height:58px;object-fit:contain; }
+.ny-greeting { color:#ffe0a2;font-size:12px;font-weight:750;line-height:1.35;white-space:nowrap; }
+.ny-theme .panel { border-color:#cddfd7; box-shadow:var(--shadow), inset 0 3px 0 #e7d4a9; }
+.ny-theme .panel h2 { color:#194c40; }
+.ny-theme .poker-grid { grid-template-columns:repeat(auto-fit,minmax(58px,1fr)); }
+.ny-theme .poker-card { position:relative; border-color:#b9d1c5; background:linear-gradient(155deg,#fffefa,#f8f4e9); color:#193f36; box-shadow:0 3px 6px #193f3610; }
+.ny-theme .poker-card:nth-child(even) { color:#9b303c; border-color:#e4c4bf; }
+.ny-theme .poker-card::before,.ny-theme .poker-card::after { content:"";position:absolute;width:12px;height:12px;pointer-events:none;background-size:contain;background-repeat:no-repeat;opacity:.85; }
+.ny-theme .poker-card::before { top:5px;left:5px; }
+.ny-theme .poker-card::after { bottom:5px;right:5px;transform:rotate(180deg); }
+.ny-theme .poker-card:nth-child(odd)::before,.ny-theme .poker-card:nth-child(odd)::after { background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath fill='%231a604c' d='M10 1C8 5 2 8 2 12a4 4 0 0 0 7 2c0 3-2 4-3 5h8c-1-1-3-2-3-5a4 4 0 0 0 7-2C18 8 12 5 10 1Z'/%3E%3C/svg%3E"); }
+.ny-theme .poker-card:nth-child(even)::before,.ny-theme .poker-card:nth-child(even)::after { background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath fill='%23b43c47' d='M10 18C7 15 1 11 1 6a5 5 0 0 1 9-2 5 5 0 0 1 9 2c0 5-6 9-9 12Z'/%3E%3C/svg%3E"); }
+.ny-theme .poker-card:hover:not(:disabled),.ny-theme .poker-card.active { color:#814100;border-color:var(--accent);background:#fff0d6;box-shadow:0 0 0 2px #ef7d0033; }
+.ny-welcome { text-align:center; padding:14px 8px 7px; color:#194c40; }
+.ny-welcome img { display:block; width:min(280px,100%);height:auto;margin:0 auto 8px; }
+.ny-welcome-title { font-weight:800;font-size:20px;letter-spacing:-.02em; }
+.ny-welcome-line { color:#536b62;font-size:13px;margin-top:5px; }
+.ny-theme .login-panel { border-top:3px solid #d6ad66; }
+@media (max-width:1100px) { .ny-greeting { display:none; } .ny-header-art {width:118px;height:49px;} }
+@media (max-width:700px) { .ny-theme .header-inner {flex-wrap:wrap;gap:8px;padding:13px 12px 10px;} .ny-theme .brand-block { flex:1 1 100%;gap:9px; } .ny-header-celebration {margin-left:auto;} .ny-header-art {width:92px;height:43px;} .ny-theme .user-box {flex:1 1 100%;} .ny-theme .header-inner p {font-size:11px;} }
+@media (max-width:400px) { .ny-header-art {width:66px;height:36px;} .ny-theme .header-inner h1 {font-size:20px;} }
