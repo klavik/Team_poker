@@ -11,12 +11,11 @@ import {
 import {
   getFirestore,
   doc,
-  getDocFromServer,
-  onSnapshot,
-  setDoc,
-  updateDoc,
   serverTimestamp
 } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-firestore.js";
+
+import { createFirestoreOps } from "./firestore-guard.js?v=1.3.20n";
+const { getDocFromServer, onSnapshot, setDoc, updateDoc } = createFirestoreOps("gitlab");
 
 const config =
   window.GITLAB_CONNECTOR_INTEGRATION || {};
@@ -246,8 +245,10 @@ function isQuotaError(error) {
 
 function recordError(entry, error) {
   const quota = isQuotaError(error);
-  if (quota) quotaUntil = Math.max(quotaUntil, Date.now() + QUOTA_COOLDOWN_MS);
-  entry.blockedUntil = Date.now() + (quota ? QUOTA_COOLDOWN_MS : ERROR_COOLDOWN_MS);
+  const blockedUntil = error?.teamPokerQuotaPaused && Number.isFinite(error.retryAt)
+    ? error.retryAt : Date.now() + (quota ? QUOTA_COOLDOWN_MS : ERROR_COOLDOWN_MS);
+  if (quota) quotaUntil = Math.max(quotaUntil, blockedUntil);
+  entry.blockedUntil = blockedUntil;
   entry.error = quota
     ? "Лимит чтения Firestore исчерпан. Проверка приостановлена; повторите позже."
     : `Не удалось получить статус задания GitLab: ${error?.message || error}.`;
@@ -511,6 +512,7 @@ async function start() {
     if (document.hidden) stopWatch(active);
     else resume();
   });
+  window.addEventListener("team-poker:firestore-quota-resumed", resume);
   window.addEventListener("online", () => {
     if (active?.error || (active && !active.unsubscribe && !active.terminal)) resume();
   });

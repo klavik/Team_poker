@@ -21,24 +21,14 @@ import {
   memoryLocalCache,
   collection,
   doc,
-  addDoc,
-  setDoc,
-  updateDoc,
-  deleteDoc,
-  getDocs,
-  getDocsFromServer,
-  getDoc,
-  query,
   where,
-  onSnapshot,
-  writeBatch,
-  runTransaction,
   serverTimestamp,
   arrayUnion,
-  arrayRemove,
-  enableNetwork,
-  disableNetwork
+  arrayRemove
 } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-firestore.js";
+
+import { createFirestoreOps, configureFirestoreGuard, quotaPaused } from "./firestore-guard.js?v=1.3.20n";
+const { query, onSnapshot, getDoc, getDocs, getDocsFromServer, addDoc, setDoc, updateDoc, deleteDoc, writeBatch, runTransaction } = createFirestoreOps("app");
 
 const SCALE = [0.5, 1, 2, 3, 5, 8, 13];
 const runtimeConfig = window.PLANNING_POKER_CONFIG || {};
@@ -78,7 +68,18 @@ let unsubscribeVoteStatuses = null;
 let unsubscribeVotes = null;
 let unsubscribeRounds = null;
 let unsubscribeUsers = null;
+let directoryLoading = false;
+let directoryGeneration = 0;
+let auditLoading = false;
+let auditGeneration = 0;
+let auditError = null;
+let profileNeedsRetry = false;
+let lastProfileUid = null;
+let legacyVoteGeneration = 0;
+const legacyVoteLoadedRounds = new Set();
+const legacyVoteLoadingRounds = new Set();
 let activeVoteSubscriptionKey = null;
+let voteListenersFailed = false;
 let editingMemberEmail = null;
 // A refresh opens the latest session; a fresh explicit deep link is respected.
 let pendingTaskLink = initialTaskLink();
@@ -106,6 +107,10 @@ let calculatorDeliverySyncMeta = {
   задачи одной и той же сессии при каждом переключении между сессиями.
 */
 const sessionIssuesCache = new Map();
+const sessionIssuesCacheTime = new Map();
+const HISTORY_CACHE_TTL = 10 * 60 * 1000;
+const historyReadsInFlight = new Map();
+const historyReadRetryAfter = new Map();
 let gitlabHistoryRequestId = 0;
 
 /*
@@ -972,6 +977,8 @@ function friendlyError(error) {
     "auth/network-request-failed": "Firebase временно недоступен. Проверьте соединение.",
     "permission-denied": "Недостаточно прав для выполнения действия.",
     "firestore/permission-denied": "Недостаточно прав для выполнения действия.",
+    "resource-exhausted": "Лимит Firestore исчерпан. Синхронизация временно приостановлена.",
+    "firestore/resource-exhausted": "Лимит Firestore исчерпан. Синхронизация временно приостановлена.",
     "firestore/unavailable": "Firestore временно недоступен.",
     "firestore/failed-precondition": "Операция временно недоступна или требуется настройка Firestore."
   };
@@ -1098,22 +1105,22 @@ function clearVoteListeners() {
   unsubscribeVotes = null;
   unsubscribeRounds = null;
   activeVoteSubscriptionKey = null;
+  voteListenersFailed = false;
 
   state.voteStatuses = [];
   state.votes = [];
   state.myVote = null;
   state.rounds = [];
   state.historicalVotes = [];
+  legacyVoteGeneration++;
+  legacyVoteLoadedRounds.clear();
+  legacyVoteLoadingRounds.clear();
 }
 
 function clearIssueListener() {
   unsubscribe(unsubscribeIssues);
-  unsubscribe(unsubscribeIssueAudit);
-
+  stopIssueAuditListener();
   unsubscribeIssues = null;
-  unsubscribeIssueAudit = null;
-
-  state.issueAudit = [];
   clearVoteListeners();
 }
 
@@ -1127,11 +1134,9 @@ function clearTeamListeners() {
 
 function clearAllListeners() {
   unsubscribe(unsubscribeTeams);
-  unsubscribe(unsubscribeUsers);
+  stopUsersDirectoryListener();
 
   unsubscribeTeams = null;
-  unsubscribeUsers = null;
-
   clearDeliveryStatusRefreshListener();
   clearGitLabDiscoveryListener();
   clearTeamListeners();
@@ -1178,23 +1183,40 @@ async function init() {
     runtimeConfig.firestoreDatabaseId || "(default)"
   );
 
+  configureFirestoreGuard(db);
   await setPersistence(auth, browserLocalPersistence);
 
   onAuthStateChanged(auth, user => {
+    const userChanged = currentUser?.uid !== user?.uid;
     currentUser = user;
     renderAuth();
 
     if (user) {
+      if (!userChanged && unsubscribeTeams) return;
       clearAllListeners();
-
-      // Каталог и команды не должны зависеть от успешности записи профиля.
+      // Never reuse historical data or in-flight results under another identity.
+      gitlabHistoryRequestId++;
+      sessionIssuesCache.clear();
+      sessionIssuesCacheTime.clear();
+      historyReadsInFlight.clear();
+      historyReadRetryAfter.clear();
+      if (userChanged) {
+        myCurrentVoteContextKey = "";
+        myCurrentVoteByIssueId.clear();
+        myCurrentVoteLookupState.clear();
+        resetState();
+      }
       startTeamsListener();
-      startUsersDirectoryListener();
-
-      ensureCurrentUserProfile()
-        .catch(error => handleError(error));
+      registerCurrentProfile();
     } else {
       clearAllListeners();
+      gitlabHistoryRequestId++;
+      sessionIssuesCache.clear();
+      sessionIssuesCacheTime.clear();
+      historyReadsInFlight.clear();
+      historyReadRetryAfter.clear();
+      profileNeedsRetry = false;
+      lastProfileUid = null;
       resetState();
     }
   });
@@ -1367,10 +1389,23 @@ function bindEvents() {
     if (event.key === "Enter") changePassword();
   });
 
+  // Firestore SDK reconnects by itself. A forced disable/enable cycle would
+  // restart all watchers and may cause extra reads during unstable networking.
   window.addEventListener("online", () => {
     hideConnectionProblem();
-    synchronize(false);
   });
+  window.addEventListener("team-poker:firestore-quota-resumed", () => {
+    if (profileNeedsRetry) registerCurrentProfile();
+    if (state.teamId && state.sessionId) refreshGitlabIssueHistory();
+    loadMyCurrentVotesForActiveIssues().catch(console.warn);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden || quotaPaused() || !currentUser) return;
+    refreshGitlabIssueHistory();
+    loadMyCurrentVotesForActiveIssues().catch(console.warn);
+  });
+  $("membersDialog").addEventListener("close", stopUsersDirectoryListener);
+  $("issueAuditDialog").addEventListener("close", stopIssueAuditListener);
 
   window.addEventListener("offline", () => {
     showConnectionProblem("Нет подключения к интернету. Изменения будут сохранены локально.");
@@ -1381,6 +1416,17 @@ function bindEvents() {
     if (pendingTaskLink) sessionSelectionLocked = true;
     taskLinkErrorShown = false;
     applyPendingTaskLink();
+  });
+}
+
+function registerCurrentProfile() {
+  const uid = currentUser?.uid;
+  if (!uid || (!profileNeedsRetry && lastProfileUid === uid)) return;
+  lastProfileUid = uid;
+  profileNeedsRetry = false;
+  ensureCurrentUserProfile().catch(error => {
+    if (currentUser?.uid === uid && (quotaPaused() || error?.code === "resource-exhausted")) profileNeedsRetry = true;
+    handleError(error);
   });
 }
 
@@ -1401,13 +1447,25 @@ async function ensureCurrentUserProfile() {
   );
 }
 
-function startUsersDirectoryListener() {
+function stopUsersDirectoryListener() {
+  directoryGeneration++;
   unsubscribe(unsubscribeUsers);
+  unsubscribeUsers = null;
+  directoryLoading = false;
+  state.directoryUsers = [];
+}
 
+function startUsersDirectoryListener() {
+  if (unsubscribeUsers || !$("membersDialog").open || !isAdmin() || !currentUser) return;
+  const generation = ++directoryGeneration;
+  directoryLoading = true;
+  renderAvailableUsers();
   unsubscribeUsers = onSnapshot(
     collection(db, "users"),
     { includeMetadataChanges: true },
     snapshot => {
+      if (generation !== directoryGeneration || !$("membersDialog").open || !isAdmin()) return;
+      directoryLoading = snapshot.metadata.fromCache && !snapshot.docs.length;
       state.directoryUsers = snapshot.docs
         .map(userDoc => ({
           id: userDoc.id,
@@ -1422,7 +1480,12 @@ function startUsersDirectoryListener() {
 
       renderAvailableUsers();
     },
-    error => handleError(error)
+    error => {
+      if (generation !== directoryGeneration) return;
+      stopUsersDirectoryListener();
+      setFormMessage($("memberDialogMessage"), friendlyError(error));
+      renderAvailableUsers();
+    }
   );
 }
 
@@ -1448,6 +1511,13 @@ function renderAvailableUsers() {
   );
 
   const allUsers = state.directoryUsers;
+  if (directoryLoading && !allUsers.length) {
+    select.innerHTML = '<option value="">Загрузка каталога…</option>';
+    select.disabled = true;
+    $("addMemberBtn").disabled = true;
+    if (status) status.textContent = "Загружаем каталог пользователей.";
+    return;
+  }
   const availableUsers = allUsers.filter(
     user => !memberEmails.has(normalizeEmail(user.email))
   );
@@ -1772,21 +1842,6 @@ async function logout() {
   }
 }
 
-async function synchronize(showSuccess = false) {
-  if (!db) return;
-
-  try {
-    await disableNetwork(db);
-    await enableNetwork(db);
-    hideConnectionProblem();
-
-    if (showSuccess) {
-      toast("Соединение Firestore переподключено.", "success", 2500);
-    }
-  } catch (error) {
-    handleError(error);
-  }
-}
 
 function resetState() {
   Object.assign(state, {
@@ -1893,8 +1948,12 @@ function selectTeam(teamId) {
 
   clearTeamListeners();
 
-  sessionIssuesCache.clear();
+  // Retain already-loaded history by team for this authenticated user only.
+  // The ten-minute TTL prevents unlimited staleness when switching teams.
+  historyReadsInFlight.clear();
+  historyReadRetryAfter.clear();
   gitlabHistoryRequestId += 1;
+  stopUsersDirectoryListener();
   selectedVotingIssueIds.clear();
   bulkVotingInProgress = false;
   bulkMoveInProgress = false;
@@ -1932,7 +1991,11 @@ function resetTeamDependentState() {
   clearTeamListeners();
 
   sessionIssuesCache.clear();
+  sessionIssuesCacheTime.clear();
+  historyReadsInFlight.clear();
+  historyReadRetryAfter.clear();
   gitlabHistoryRequestId += 1;
+  stopUsersDirectoryListener();
   selectedVotingIssueIds.clear();
   bulkVotingInProgress = false;
   bulkMoveInProgress = false;
@@ -1978,6 +2041,8 @@ function startMembersListener() {
       state.role = state.members.find(member => member.email === email)?.role || null;
 
       renderMembers();
+      if ($("membersDialog").open && isAdmin()) startUsersDirectoryListener();
+      else if (unsubscribeUsers) stopUsersDirectoryListener();
       renderAvailableUsers();
       show($("memberEditor"), isAdmin());
       renderTeamControls();
@@ -2189,6 +2254,7 @@ function openMembersDialog() {
   renderAvailableUsers();
   show($("memberEditor"), isAdmin());
   openDialog("membersDialog");
+  if (isAdmin()) startUsersDirectoryListener();
 }
 
 function renderMembers() {
@@ -2629,6 +2695,7 @@ function startSessionsListener() {
         selectSession(nextSessionId);
       } else {
         renderTeamControls();
+        if (!snapshot.metadata.fromCache) refreshGitlabIssueHistory();
       }
 
       if (!nextSessionId) {
@@ -2717,8 +2784,9 @@ function selectSession(sessionId) {
   }
 
   startIssuesListener();
-  startIssueAuditListener();
-  refreshGitlabIssueHistory();
+  if ($("issueAuditDialog").open) startIssueAuditListener();
+  // Historical GitLab comparisons are loaded only after seeing actual
+  // GitLab issues in this session (see the issues subscription).
 }
 
 async function createSession() {
@@ -2898,31 +2966,39 @@ function buildIssueAuditEvent({
   };
 }
 
-function startIssueAuditListener() {
+function stopIssueAuditListener() {
+  auditGeneration++;
   unsubscribe(unsubscribeIssueAudit);
   unsubscribeIssueAudit = null;
+  auditLoading = false;
+  auditError = null;
   state.issueAudit = [];
+}
 
-  if (!state.teamId || !state.sessionId) {
-    renderIssueAudit();
-    return;
-  }
-
+function startIssueAuditListener() {
+  if (unsubscribeIssueAudit || !$("issueAuditDialog").open || !state.teamId || !state.sessionId) return;
+  const generation = ++auditGeneration;
+  auditLoading = true;
+  auditError = null;
+  renderIssueAudit();
   unsubscribeIssueAudit = onSnapshot(
     issueAuditCollectionRef(),
     { includeMetadataChanges: true },
     snapshot => {
+      if (generation !== auditGeneration || !$("issueAuditDialog").open) return;
+      auditLoading = snapshot.metadata.fromCache && !snapshot.docs.length;
       state.issueAudit = snapshot.docs
         .map(auditDoc => ({ id: auditDoc.id, ...auditDoc.data() }))
-        .sort(
-          (left, right) =>
-            timestampValue(right.occurredAt) -
-            timestampValue(left.occurredAt)
-        );
-
+        .sort((left, right) => timestampValue(right.occurredAt) - timestampValue(left.occurredAt));
       renderIssueAudit();
     },
-    error => handleError(error)
+    error => {
+      if (generation !== auditGeneration) return;
+      stopIssueAuditListener();
+      auditError = friendlyError(error);
+      renderIssueAudit();
+      handleError(error);
+    }
   );
 }
 
@@ -2996,6 +3072,14 @@ function renderIssueAudit() {
   const root = $("issueAuditList");
   if (!root) return;
 
+  if (auditError) {
+    root.innerHTML = '<div class="message error">' + escapeHtml(auditError) + '</div>';
+    return;
+  }
+  if (auditLoading && !state.issueAudit.length) {
+    root.innerHTML = '<div class="empty-state">Загружаем журнал действий…</div>';
+    return;
+  }
   const events = combinedIssueAuditEvents();
 
   if (!events.length) {
@@ -3070,8 +3154,8 @@ function renderIssueAudit() {
 }
 
 function openIssueAuditDialog() {
-  renderIssueAudit();
   openDialog("issueAuditDialog");
+  startIssueAuditListener();
 }
 
 function renderIssueAuthorMeta() {
@@ -3184,10 +3268,9 @@ function cacheSessionIssues(
   sessionId,
   issues
 ) {
-  sessionIssuesCache.set(
-    sessionIssuesCacheKey(teamId, sessionId),
-    issues.map(issue => ({ ...issue }))
-  );
+  const key = sessionIssuesCacheKey(teamId, sessionId);
+  sessionIssuesCache.set(key, issues.map(issue => ({ ...issue })));
+  sessionIssuesCacheTime.set(key, Date.now());
 }
 
 function occurrenceTimestamp(
@@ -3311,83 +3394,54 @@ function priorGitlabTooltip(occurrences) {
 }
 
 async function refreshGitlabIssueHistory() {
-  const requestId = ++gitlabHistoryRequestId;
+  const generation = gitlabHistoryRequestId;
+  const uid = currentUser?.uid;
   const teamId = state.teamId;
   const currentSessionId = state.sessionId;
-
-  if (!teamId || !currentSessionId) {
-    renderIssues();
-    return;
-  }
-
-  const sessionsToLoad = state.sessions.filter(
-    session =>
-      session.id !== currentSessionId
-      && !sessionIssuesCache.has(
-        sessionIssuesCacheKey(
-          teamId,
-          session.id
-        )
-      )
-  );
-
-  if (!sessionsToLoad.length) {
-    renderIssues();
-    return;
-  }
-
-  const results = await Promise.allSettled(
-    sessionsToLoad.map(async session => {
-      const snapshot = await getDocs(
-        collection(
-          db,
-          "teams", teamId,
-          "sessions", session.id,
-          "issues"
-        )
-      );
-
-      const issues = snapshot.docs
-        .map(issueDoc => ({
-          id: issueDoc.id,
-          ...issueDoc.data()
-        }))
-        .filter(
-          issue => issue.moveState !== "copying"
-        );
-
-      return {
-        sessionId: session.id,
-        issues
-      };
-    })
-  );
-
-  if (
-    requestId !== gitlabHistoryRequestId
-    || teamId !== state.teamId
-    || currentSessionId !== state.sessionId
-  ) {
-    return;
-  }
-
-  for (const result of results) {
-    if (result.status === "fulfilled") {
-      cacheSessionIssues(
-        teamId,
-        result.value.sessionId,
-        result.value.issues
-      );
-    } else {
-      console.warn(
-        "Не удалось загрузить задачи одной из "
-        + "предыдущих сессий для проверки GitLab-ссылок:",
-        result.reason
-      );
+  if (!uid || !teamId || !currentSessionId || quotaPaused() || document.hidden
+      || !state.issues.some(issue => normalizeGitlabIssueUrl(issue.gitlabUrl))) return;
+  const valid = () => generation === gitlabHistoryRequestId && currentUser?.uid === uid && state.teamId === teamId;
+  const tasks = [];
+  for (const session of state.sessions) {
+    const key = sessionIssuesCacheKey(teamId, session.id);
+    const previousCachedAt = sessionIssuesCacheTime.get(key);
+    if (session.id === currentSessionId
+        || (sessionIssuesCache.has(key) && Date.now() - (previousCachedAt || 0) < HISTORY_CACHE_TTL)
+        || Date.now() < (historyReadRetryAfter.get(key) || 0)) continue;
+    if (historyReadsInFlight.has(key)) {
+      tasks.push(historyReadsInFlight.get(key));
+      continue;
     }
+    const promise = Promise.resolve().then(async () => {
+      try {
+        if (!valid()) return;
+        const snapshot = await getDocs(collection(db, "teams", teamId, "sessions", session.id, "issues"));
+        if (!valid()) return;
+        // A live subscription is more authoritative than an earlier read.
+        if (state.sessionId !== session.id && sessionIssuesCacheTime.get(key) === previousCachedAt) {
+          if (!snapshot.metadata?.fromCache || !sessionIssuesCache.has(key)) {
+            cacheSessionIssues(teamId, session.id, snapshot.docs.map(issueDoc => ({
+              id: issueDoc.id, ...issueDoc.data()
+            })).filter(issue => issue.moveState !== "copying"));
+          }
+          if (snapshot.metadata?.fromCache) {
+            sessionIssuesCacheTime.set(key, 0);
+            historyReadRetryAfter.set(key, Date.now() + 60000);
+          }
+        }
+      } catch (error) {
+        if (valid()) historyReadRetryAfter.set(key, Date.now() + 60000);
+        console.warn("Не удалось загрузить историю GitLab-ссылок", error);
+      } finally {
+        if (historyReadsInFlight.get(key) === promise) historyReadsInFlight.delete(key);
+      }
+    });
+    historyReadsInFlight.set(key, promise);
+    tasks.push(promise);
   }
-
-  renderIssues();
+  if (!tasks.length) return;
+  await Promise.allSettled(tasks);
+  if (valid()) renderIssues();
 }
 
 function startIssuesListener() {
@@ -3428,11 +3482,9 @@ function startIssuesListener() {
               - timestampValue(a.createdAt);
         });
 
-      cacheSessionIssues(
-        state.teamId,
-        state.sessionId,
-        state.issues
-      );
+      if (!snapshot.metadata.fromCache) {
+        cacheSessionIssues(state.teamId, state.sessionId, state.issues);
+      }
 
       const previousIssue = state.issue;
       const linkedIssueId = (
@@ -3477,6 +3529,8 @@ function startIssuesListener() {
         renderIssuesFallback(renderError);
       }
 
+      if (!snapshot.metadata.fromCache) refreshGitlabIssueHistory();
+      if ($("issueAuditDialog").open && !auditLoading) renderIssueAudit();
       loadMyCurrentVotesForActiveIssues()
         .catch(error=>{
           console.warn(
@@ -4138,6 +4192,8 @@ async function loadMyCurrentVotesForActiveIssues() {
     || !currentUser?.uid
     || !state.teamId
     || !state.sessionId
+    || quotaPaused()
+    || document.hidden
   ) {
     return;
   }
@@ -4149,11 +4205,8 @@ async function loadMyCurrentVotesForActiveIssues() {
     issue =>
       issueCanHaveCurrentVote(issue)
       && issue.id !== state.issueId
-      && !["loading", "loaded"].includes(
-        myCurrentVoteLookupState.get(
-          currentVoteLookupKey(issue)
-        )
-      )
+      && !["loading", "loaded"].includes(myCurrentVoteLookupState.get(currentVoteLookupKey(issue)))
+      && Date.now() >= (Number(myCurrentVoteLookupState.get(currentVoteLookupKey(issue))) || 0)
   );
 
   if (!candidates.length) return;
@@ -4220,9 +4273,7 @@ async function loadMyCurrentVotesForActiveIssues() {
           contextKey
           === currentVoteListContextKey()
         ) {
-          myCurrentVoteLookupState.delete(
-            lookupKey
-          );
+          myCurrentVoteLookupState.set(lookupKey, Date.now() + 60000);
         }
 
         console.warn(
@@ -5203,7 +5254,7 @@ function selectIssue(issueId, options = {}) {
   renderIssues();
 
   if (state.issue) {
-    startVoteListeners();
+    if (voteListenersFailed || voteSubscriptionKey(state.issue) !== activeVoteSubscriptionKey) startVoteListeners();
     renderIssue();
 
     if (!options.preserveHash) {
@@ -6011,6 +6062,9 @@ function voteSubscriptionKey(issue = state.issue) {
   if (!issue) return null;
 
   return [
+    currentUser?.uid || "",
+    state.teamId || "",
+    state.sessionId || "",
     issue.id,
     Number(issue.currentRound || 0),
     String(issue.status || ""),
@@ -6042,6 +6096,7 @@ function handleVoteSubscriptionError(
     return;
   }
 
+  voteListenersFailed = true;
   handleError(error);
 }
 
@@ -6088,61 +6143,65 @@ function startVoteListeners() {
     Запрос по userId безопасен: правила могут доказать, что приложение
     читает только голоса текущего пользователя. Пустой результат допустим.
   */
-  const ownVotesQuery = query(
-    collection(db, ...issueBase, "votes"),
-    where("userId", "==", currentUser.uid)
-  );
+  const manualEstimated = state.issue.status === "estimated" && state.issue.estimateMethod === "manual";
+  if (state.issue.status !== "pending" && !manualEstimated) {
+    const ownVotesQuery = query(
+      collection(db, ...issueBase, "votes"),
+      where("userId", "==", currentUser.uid)
+    );
 
-  unsubscribeOwnVote = onSnapshot(
-    ownVotesQuery,
-    snapshot => {
-      if (!isActiveVoteSubscription(subscriptionKey)) return;
+    unsubscribeOwnVote = onSnapshot(
+      ownVotesQuery,
+      snapshot => {
+        if (!isActiveVoteSubscription(subscriptionKey)) return;
 
-      const voteDoc = snapshot.docs.find(
-        item => Number(item.data().round) === round
-      );
+        const voteDoc = snapshot.docs.find(
+          item => Number(item.data().round) === round
+        );
 
-      state.myVote = voteDoc
-        ? { id: voteDoc.id, ...voteDoc.data() }
-        : null;
+        state.myVote = voteDoc
+          ? { id: voteDoc.id, ...voteDoc.data() }
+          : null;
 
-      cacheMyCurrentVote(
-        state.issue,
-        state.myVote
-      );
+        cacheMyCurrentVote(
+          state.issue,
+          state.myVote
+        );
 
-      renderIssues();
-      renderIssue();
-    },
-    error => handleVoteSubscriptionError(
-      error,
-      subscriptionKey,
-      "own-vote"
-    )
-  );
+        renderIssues();
+        renderIssue();
+      },
+      error => handleVoteSubscriptionError(
+        error,
+        subscriptionKey,
+        "own-vote"
+      )
+    );
 
-  const statusQuery = query(
-    collection(db, ...issueBase, "vote_status"),
-    where("round", "==", round)
-  );
+    const statusQuery = query(
+      collection(db, ...issueBase, "vote_status"),
+      where("round", "==", round)
+    );
 
-  unsubscribeVoteStatuses = onSnapshot(
-    statusQuery,
-    snapshot => {
-      if (!isActiveVoteSubscription(subscriptionKey)) return;
+    unsubscribeVoteStatuses = onSnapshot(
+      statusQuery,
+      snapshot => {
+        if (!isActiveVoteSubscription(subscriptionKey)) return;
 
-      state.voteStatuses = snapshot.docs.map(statusDoc => ({
-        id: statusDoc.id,
-        ...statusDoc.data()
-      }));
-      renderIssue();
-    },
-    error => handleVoteSubscriptionError(
-      error,
-      subscriptionKey,
-      "vote-status"
-    )
-  );
+        state.voteStatuses = snapshot.docs.map(statusDoc => ({
+          id: statusDoc.id,
+          ...statusDoc.data()
+        }));
+        renderIssue();
+      },
+      error => handleVoteSubscriptionError(
+        error,
+        subscriptionKey,
+        "vote-status"
+      )
+    );
+
+  }
 
   unsubscribeRounds = onSnapshot(
     collection(db, ...issueBase, "rounds"),
@@ -6154,6 +6213,11 @@ function startVoteListeners() {
         .map(roundDoc => ({ id: roundDoc.id, ...roundDoc.data() }))
         .sort((a, b) => Number(b.round) - Number(a.round));
       renderRoundHistory();
+      if (!snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites) {
+        loadLegacyHistoricalVotes(subscriptionKey).catch(
+          error => handleVoteSubscriptionError(error, subscriptionKey, "historical-votes")
+        );
+      }
     },
     error => handleVoteSubscriptionError(
       error,
@@ -6162,15 +6226,7 @@ function startVoteListeners() {
     )
   );
 
-  loadLegacyHistoricalVotes(subscriptionKey).catch(
-    error => handleVoteSubscriptionError(
-      error,
-      subscriptionKey,
-      "historical-votes"
-    )
-  );
-
-  if (["revealed", "estimated"].includes(state.issue.status)) {
+  if (!manualEstimated && ["revealed", "estimated"].includes(state.issue.status)) {
     const votesQuery = query(
       collection(db, ...issueBase, "votes"),
       where("round", "==", round)
@@ -6232,65 +6288,35 @@ function calculateVoteStats(votes) {
 }
 
 async function loadLegacyHistoricalVotes(subscriptionKey = activeVoteSubscriptionKey) {
-  state.historicalVotes = [];
-
   const issue = state.issue;
-  if (!issue || !isActiveVoteSubscription(subscriptionKey)) {
-    renderRoundHistory();
-    return;
-  }
-
-  // Фиксируем идентификаторы, чтобы переключение задачи во время запросов
-  // не направило следующий запрос в другую коллекцию.
-  const requestedTeamId = state.teamId;
-  const requestedSessionId = state.sessionId;
-  const requestedIssueId = issue.id;
+  const generation = legacyVoteGeneration;
+  const valid = () => generation === legacyVoteGeneration && isActiveVoteSubscription(subscriptionKey);
+  if (!issue || !valid() || quotaPaused()) return;
   const currentRound = Number(issue.currentRound);
-
-  if (currentRound <= 1) {
-    renderRoundHistory();
-    return;
-  }
-
-  const historical = [];
-  const requestedVotesRef = collection(
-    db,
-    "teams", requestedTeamId,
-    "sessions", requestedSessionId,
-    "issues", requestedIssueId,
-    "votes"
-  );
-
-  for (let round = 1; round < currentRound; round += 1) {
-    const snapshot = await getDocs(
-      query(
-        requestedVotesRef,
-        where("round", "==", round)
-      )
-    );
-
-    snapshot.docs.forEach(voteDoc => {
-      historical.push({ id: voteDoc.id, ...voteDoc.data() });
-    });
-
-    // Пользователь уже переключился на другую задачу — результат не применяем.
-    if (
-      !isActiveVoteSubscription(subscriptionKey) ||
-      state.teamId !== requestedTeamId ||
-      state.sessionId !== requestedSessionId ||
-      state.issue?.id !== requestedIssueId
-    ) {
-      return;
+  if (currentRound <= 1) return;
+  const archived = new Map(state.rounds.map(round => [Number(round.round), round]));
+  const votesRef = collection(db, "teams", state.teamId, "sessions", state.sessionId, "issues", issue.id, "votes");
+  for (let round = 1; round < currentRound; round++) {
+    if (!valid()) return;
+    const record = archived.get(round);
+    // Modern round snapshots include the entire results array and its count.
+    // Missing/incomplete legacy snapshots keep the original fallback.
+    const complete = record && (record.estimateMethod === "manual"
+      || (Array.isArray(record.votes) && Number.isInteger(record.voteCount)
+          && record.voteCount === record.votes.length
+          && record.votes.every(vote => vote?.userId && Number.isFinite(Number(vote.value)))));
+    if (complete || legacyVoteLoadedRounds.has(round) || legacyVoteLoadingRounds.has(round)) continue;
+    legacyVoteLoadingRounds.add(round);
+    try {
+      const snapshot = await getDocs(query(votesRef, where("round", "==", round)));
+      if (!valid()) return;
+      const historical = snapshot.docs.map(voteDoc => ({ id: voteDoc.id, ...voteDoc.data() }));
+      state.historicalVotes = state.historicalVotes.filter(vote => Number(vote.round) !== round).concat(historical);
+      if (!snapshot.metadata?.fromCache) legacyVoteLoadedRounds.add(round);
+      renderRoundHistory();
+    } finally {
+      if (valid()) legacyVoteLoadingRounds.delete(round);
     }
-  }
-
-  if (
-    state.teamId === requestedTeamId &&
-    state.sessionId === requestedSessionId &&
-    state.issue?.id === requestedIssueId
-  ) {
-    state.historicalVotes = historical;
-    renderRoundHistory();
   }
 }
 

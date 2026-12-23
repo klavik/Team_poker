@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>Team_poker v1.3.19n</title>
+  <title>Team_poker v1.3.20n</title>
   <link rel="icon" type="image/svg+xml" href="./favicon-spade.svg">
-  <link rel="stylesheet" href="./styles.css?v=1.3.19">
-  <link rel="stylesheet" href="./newyear.css?v=1.3.19n2">
+  <link rel="stylesheet" href="./styles.css?v=1.3.20n">
+  <link rel="stylesheet" href="./newyear.css?v=1.3.20n">
   <script src="./firebase-config.js"></script>
   <script src="./gitlab-integration-config.js"></script>
-  <script type="module" src="./app.js?v=1.3.19"></script>
+  <script type="module" src="./app.js?v=1.3.20n"></script>
 </head>
 <body class="ny-theme">
 <header class="app-header">
@@ -24,7 +24,7 @@
         height="44"
       >
       <div class="brand-copy">
-        <h1>Team_poker <span class="app-version">v1.3.19n</span></h1>
+        <h1>Team_poker <span class="app-version" title="Сборка 1.3.20n-20261223-fs2-r2">v1.3.20n</span></h1>
         <p>Оценка backend- и frontend-задач в человеко-днях</p>
       </div>
       <div class="ny-header-celebration">
@@ -40,6 +40,7 @@
     </div>
   </div>
 
+  <div id="firestoreQuotaBanner" class="connection-banner hidden" role="status"></div>
   <div id="connectionBanner" class="connection-banner hidden" role="status"></div>
 </header>
 
@@ -781,11 +782,11 @@
 </dialog>
 
 <script src="./team-calculator-integration-config.js"></script>
-<script type="module" src="./gitlab-integration-status.js?v=1.3.19"></script>
+<script type="module" src="./gitlab-integration-status.js?v=1.3.20n"></script>
 <script type="module">
   window.addEventListener("load", async () => {
     try {
-      await import("./calculator-integration-status.js?v=1.3.19");
+      await import("./calculator-integration-status.js?v=1.3.20n");
     } catch (error) {
       console.error(
         "Модуль интеграции Team_calculator не загрузился. " +

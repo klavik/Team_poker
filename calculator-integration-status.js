@@ -11,15 +11,13 @@ import {
 import {
   getFirestore,
   collection,
-  query,
   where,
   documentId,
-  doc,
-  getDoc,
-  setDoc,
-  updateDoc,
-  onSnapshot
+  doc
 } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-firestore.js";
+
+import { createFirestoreOps } from "./firestore-guard.js?v=1.3.20n";
+const { query, getDoc, onSnapshot, setDoc, updateDoc } = createFirestoreOps("calculator");
 
 const integrationConfig =
   window.TEAM_CALCULATOR_INTEGRATION || {};
@@ -41,7 +39,8 @@ let pageSuspended = false;
 function watchCooldown(error) {
   const quota = String(error?.code || "").includes("resource-exhausted")
     || /quota exceeded|\b429\b/i.test(String(error?.message || ""));
-  const until = Date.now() + (quota ? QUOTA_COOLDOWN_MS : WATCH_ERROR_COOLDOWN_MS);
+  const until = error?.teamPokerQuotaPaused && Number.isFinite(error.retryAt)
+    ? error.retryAt : Date.now() + (quota ? QUOTA_COOLDOWN_MS : WATCH_ERROR_COOLDOWN_MS);
   if (quota) quotaUntil = Math.max(quotaUntil, until);
   return until;
 }
@@ -1794,6 +1793,7 @@ async function start() {
       if (!document.hidden) recover();
     });
     window.addEventListener("online", recover);
+    window.addEventListener("team-poker:firestore-quota-resumed", recover);
     window.addEventListener("team-poker:refresh-delivery-status", recover);
     window.addEventListener("pagehide", () => { pageSuspended = true; suspend(); });
     window.addEventListener("pageshow", event => {
